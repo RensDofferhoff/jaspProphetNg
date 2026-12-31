@@ -17,8 +17,7 @@ Imports:
     jaspStatsNg,
     prophet,
     rstan,
-    stats,
-    grDevices
+    stats
 Suggests:
     testthat,
     jsonlite

@@ -1,6 +1,6 @@
 # Core Prophet analysis & content-addressed step DAG (`jaspProphetNg`).
 # Powered by Classic CRAN `prophet` + `rstan` with single-core pinning (`cores = 1L`,
-# `refresh = 0L`, scoped `options(mc.cores = 1L)`), pointer-free CAS returns
+# `refresh = 0L`, scoped `jaspNg::jasp_with_sandbox_guards()`), pointer-free CAS returns
 # (`!jaspNg::jasp_has_externalptr()`), D11 `_end` safe column aliasing, and
 # sandbox-safe live dataset export (`report$output_dataset`).
 
@@ -19,90 +19,61 @@
 
   df <- sub_view$to_data_frame(include_row_id = TRUE)
   n <- nrow(df)
-  if (n == 0L) {
-    jaspNg::jasp_validation_error("Dataset contains no rows.")
-  }
+  if (n == 0L) jaspNg::jasp_validation_error("Dataset contains no rows.")
 
-  dep_meta  <- tryCatch(sub_view$column_meta(dependent), error = function(e) NULL)
-  time_meta <- tryCatch(sub_view$column_meta(time_col), error = function(e) NULL)
+  col_meta <- function(col) tryCatch(sub_view$column_meta(col), error = function(e) NULL)
 
-  y_all <- .prophet_vec_to_numeric(df[[dependent]], meta = dep_meta, allow_ordinal_labels = FALSE)
-  if (any(is.infinite(y_all))) {
-    jaspNg::jasp_validation_error("Found infinity in Dependent Variable.", option = "dependent")
-  }
-
-  time_info <- .prophet_parse_time(df[[time_col]], time_meta = time_meta, allow_ordinal_labels = TRUE)
-  row_ids <- as.integer(df[["__row_id"]])
+  y_all <- .prophet_coerce_num(
+    df[[dependent]], label = sub_view$display_name(dependent),
+    meta = col_meta(dependent), allow_na = TRUE, option = "dependent"
+  )
+  time_info <- .prophet_parse_time(df[[time_col]], time_meta = col_meta(time_col), allow_ordinal_labels = TRUE)
+  row_ids   <- as.integer(df[["__row_id"]])
 
   hist_mask <- if (nzchar(hist_col)) {
     .prophet_validate_binary(df[[hist_col]], "Include in Training", option = "historyIndicator")
   } else {
     rep(TRUE, n)
   }
-
   cp_mask <- if (nzchar(changepoints_col)) {
     .prophet_validate_binary(df[[changepoints_col]], "Changepoints", option = "changepoints")
   } else {
     NULL
   }
 
-  cap_all <- NULL
-  if (nzchar(cap_col)) {
-    cap_meta <- tryCatch(sub_view$column_meta(cap_col), error = function(e) NULL)
-    cap_all <- .prophet_vec_to_numeric(df[[cap_col]], meta = cap_meta, allow_ordinal_labels = FALSE)
-    if (anyNA(cap_all) || any(!is.finite(cap_all))) {
-      jaspNg::jasp_validation_error(
-        "'Carrying Capacity' contains missing or infinite values.",
-        option = "carryingCapacity"
-      )
-    }
+  cap_all <- if (nzchar(cap_col)) {
+    .prophet_coerce_num(df[[cap_col]], label = "Carrying Capacity",
+                        meta = col_meta(cap_col), allow_na = FALSE, option = "carryingCapacity")
+  } else {
+    NULL
   }
-
-  floor_all <- NULL
-  if (nzchar(floor_col)) {
-    fl_meta <- tryCatch(sub_view$column_meta(floor_col), error = function(e) NULL)
-    floor_all <- .prophet_vec_to_numeric(df[[floor_col]], meta = fl_meta, allow_ordinal_labels = FALSE)
-    if (anyNA(floor_all) || any(!is.finite(floor_all))) {
-      jaspNg::jasp_validation_error(
-        "'Saturating Minimum' contains missing or infinite values.",
-        option = "minimum"
-      )
-    }
+  floor_all <- if (nzchar(floor_col)) {
+    .prophet_coerce_num(df[[floor_col]], label = "Saturating Minimum",
+                        meta = col_meta(floor_col), allow_na = FALSE, option = "minimum")
+  } else {
+    NULL
   }
 
   cov_arrays <- list()
   for (cov in covariates) {
-    c_meta <- tryCatch(sub_view$column_meta(cov), error = function(e) NULL)
-    c_arr <- .prophet_vec_to_numeric(df[[cov]], meta = c_meta, allow_ordinal_labels = FALSE)
-    if (anyNA(c_arr) || any(!is.finite(c_arr))) {
-      jaspNg::jasp_validation_error(
-        sprintf("Covariate '%s' contains missing or infinite values.", sub_view$display_name(cov)),
-        option = "covariates"
-      )
-    }
-    safe_nm <- unname(cov_to_safe[[cov]])
-    cov_arrays[[safe_nm]] <- c_arr
+    c_arr <- .prophet_coerce_num(df[[cov]], label = sub_view$display_name(cov),
+                                 meta = col_meta(cov), allow_na = FALSE, option = "covariates")
+    cov_arrays[[unname(cov_to_safe[[cov]])]] <- c_arr
   }
 
-  y_train <- y_all[hist_mask]
-  y_train_fin <- y_train[is.finite(y_train)]
+  y_train_fin <- y_all[hist_mask]
+  y_train_fin <- y_train_fin[is.finite(y_train_fin)]
   if (length(y_train_fin) < 2L) {
-    jaspNg::jasp_validation_error(
-      "Dependent variable must have at least 2 finite training observations.",
-      option = "dependent"
-    )
+    jaspNg::jasp_validation_error("Dependent variable must have at least 2 finite training observations.", option = "dependent")
   }
-  if (is.na(stats::sd(y_train_fin)) || stats::sd(y_train_fin) == 0.0) {
-    jaspNg::jasp_validation_error(
-      "Dependent variable has zero variance in training observations.",
-      option = "dependent"
-    )
+  y_sd <- jaspStatsNg::js_safe_std(y_train_fin)
+  if (is.na(y_sd) || y_sd == 0.0) {
+    jaspNg::jasp_validation_error("Dependent variable has zero variance in training observations.", option = "dependent")
   }
 
   for (cov in covariates) {
-    safe_nm <- unname(cov_to_safe[[cov]])
-    c_tr <- cov_arrays[[safe_nm]][hist_mask]
-    if (length(c_tr) < 2L || is.na(stats::sd(c_tr)) || stats::sd(c_tr) == 0.0) {
+    c_sd <- jaspStatsNg::js_safe_std(cov_arrays[[unname(cov_to_safe[[cov]])]][hist_mask])
+    if (is.na(c_sd) || c_sd == 0.0) {
       jaspNg::jasp_validation_error(
         sprintf("Covariate '%s' has zero variance in training observations.", sub_view$display_name(cov)),
         option = "covariates"
@@ -156,21 +127,11 @@
   }
 
   if (identical(growth, "logistic")) {
-    fit_dat$cap <- if (isTRUE(use_cap_col) && !is.null(prepared$cap_all)) {
-      prepared$cap_all
-    } else {
-      rep(as.double(const_cap), nrow(fit_dat))
-    }
-    fit_dat$floor <- if (isTRUE(use_floor_col) && !is.null(prepared$floor_all)) {
-      prepared$floor_all
-    } else {
-      rep(as.double(const_floor), nrow(fit_dat))
-    }
+    fit_dat$cap   <- if (isTRUE(use_cap_col) && !is.null(prepared$cap_all)) prepared$cap_all else rep(as.double(const_cap), nrow(fit_dat))
+    fit_dat$floor <- if (isTRUE(use_floor_col) && !is.null(prepared$floor_all)) prepared$floor_all else rep(as.double(const_floor), nrow(fit_dat))
   }
 
   is_mcmc <- identical(estimation, "mcmc")
-  mcmc_n  <- if (is_mcmc) as.integer(mcmc_samples) else 0L
-
   mod <- prophet::prophet(
     growth                  = growth,
     changepoints            = cp,
@@ -180,7 +141,7 @@
     yearly.seasonality      = yearly_seasonality,
     weekly.seasonality      = weekly_seasonality,
     daily.seasonality       = daily_seasonality,
-    mcmc.samples            = mcmc_n,
+    mcmc.samples            = if (is_mcmc) as.integer(mcmc_samples) else 0L,
     interval.width          = 0.80,
     uncertainty.samples     = if (is_mcmc) 1L else 0L,
     fit                     = FALSE
@@ -188,65 +149,40 @@
 
   for (reg in regressors_spec) {
     mod <- prophet::add_regressor(
-      m           = mod,
-      name        = reg$safe,
-      prior.scale = reg$prior_scale,
-      standardize = reg$standardize,
-      mode        = reg$mode
+      m = mod, name = reg$safe, prior.scale = reg$prior_scale,
+      standardize = reg$standardize, mode = reg$mode
     )
     fit_dat[[reg$safe]] <- prepared$cov_arrays[[reg$safe]]
   }
-
   for (seas in seasonalities_spec) {
     mod <- prophet::add_seasonality(
-      m             = mod,
-      name          = seas$name,
-      period        = seas$period_days,
-      fourier.order = seas$fourier_order,
-      prior.scale   = seas$prior_scale,
-      mode          = seas$mode
+      m = mod, name = seas$name, period = seas$period_days,
+      fourier.order = seas$fourier_order, prior.scale = seas$prior_scale, mode = seas$mode
     )
   }
 
   fit_dat <- fit_dat[hist_mask, , drop = FALSE]
-
-  fit_res <- .prophet_with_single_core(.prophet_with_null_pdf(
-    jaspNg::jasp_with_optional_seed(set_seed, seed, {
-      .prophet_capture_warnings({
-        if (is_mcmc) {
-          prophet::fit.prophet(
-            m             = mod,
-            df            = fit_dat,
-            cores         = 1L,
-            refresh       = 0L,
-            show_messages = FALSE
-          )
-        } else {
-          prophet::fit.prophet(
-            m       = mod,
-            df      = fit_dat,
-            refresh = 0L
-          )
-        }
-      })
-    })
-  ))
+  fit_res <- .prophet_run_guarded(
+    if (is_mcmc) {
+      prophet::fit.prophet(m = mod, df = fit_dat, cores = 1L, refresh = 0L, show_messages = FALSE)
+    } else {
+      prophet::fit.prophet(m = mod, df = fit_dat, refresh = 0L)
+    },
+    single_core      = TRUE,
+    capture_warnings = TRUE,
+    set_seed         = set_seed,
+    seed             = seed
+  )
 
   fit <- fit_res$value
-  diag_warnings <- fit_res$warnings
   draws_array <- NULL
   n_divergent <- 0L
 
   if (is_mcmc && !is.null(fit$stan.fit)) {
     avail_pars <- tryCatch(fit$stan.fit@model_pars, error = function(e) character(0))
-    want_pars <- intersect(c("k", "m", "sigma_obs", "delta", "beta"), avail_pars)
+    want_pars  <- intersect(c("k", "m", "sigma_obs", "delta", "beta"), avail_pars)
     if (length(want_pars) > 0L) {
-      draws_array <- rstan::extract(
-        fit$stan.fit,
-        pars       = want_pars,
-        permuted   = FALSE,
-        inc_warmup = FALSE
-      )
+      draws_array <- rstan::extract(fit$stan.fit, pars = want_pars, permuted = FALSE, inc_warmup = FALSE)
     }
     sp <- tryCatch(rstan::get_sampler_params(fit$stan.fit, inc_warmup = FALSE), error = function(e) NULL)
     if (is.list(sp) && length(sp) > 0L) {
@@ -265,7 +201,7 @@
     estimation    = estimation,
     draws_array   = draws_array,
     n_divergent   = n_divergent,
-    warnings      = diag_warnings,
+    warnings      = fit_res$warnings,
     feature_names = colnames(fit$train.component.cols),
     beta_names    = setdiff(colnames(fit$train.component.cols), c("additive_terms", "multiplicative_terms"))
   )
@@ -300,30 +236,17 @@
   time_info <- prepared$time_info
 
   if (identical(prediction_type, "periodicalPrediction")) {
-    if (as.integer(periodical_number) > 0L) {
+    n_per <- as.integer(periodical_number)
+    if (n_per > 0L) {
       if (isTRUE(time_info$is_date)) {
         fut_dat <- prophet::make_future_dataframe(
-          m               = mod,
-          periods         = as.integer(periodical_number),
-          freq            = periodical_unit,
-          include_history = TRUE
+          m = mod, periods = n_per, freq = periodical_unit, include_history = TRUE
         )
       } else {
-        # Numeric time axis: step in original numeric units (using median positive step if > 1 point)
         hist_t <- .prophet_ds_to_display(mod$history.dates, time_info)
-        dt <- if (length(unique(hist_t)) >= 2L) {
-          diffs <- diff(sort(unique(hist_t)))
-          diffs <- diffs[is.finite(diffs) & diffs > 0.0]
-          if (length(diffs) > 0L) stats::median(diffs) else 1.0
-        } else {
-          1.0
-        }
-        fut_t_extra <- max(hist_t) + seq_len(as.integer(periodical_number)) * dt
-        fut_ep <- time_info$ds_origin_sec + (fut_t_extra - time_info$t_origin) * time_info$scale_sec_per_unit
-        all_ds <- c(
-          as.POSIXct(mod$history.dates, tz = "GMT"),
-          as.POSIXct(fut_ep, origin = "1970-01-01", tz = "GMT")
-        )
+        dt     <- jaspNg::jasp_infer_period_seconds(hist_t, default = 1.0)
+        fut_ep <- time_info$ds_origin_sec + (max(hist_t) + seq_len(n_per) * dt - time_info$t_origin) * time_info$scale_sec_per_unit
+        all_ds <- c(as.POSIXct(mod$history.dates, tz = "GMT"), as.POSIXct(fut_ep, origin = "1970-01-01", tz = "GMT"))
         attr(all_ds, "tzone") <- "GMT"
         fut_dat <- data.frame(ds = all_ds)
       }
@@ -331,61 +254,36 @@
       fut_dat <- data.frame(ds = mod$history.dates)
     }
   } else {
-    b_start <- .prophet_parse_single_bound(nonperiodical_start, time_info, "Start", option = "nonperiodicalPredictionStart")
-    b_end   <- .prophet_parse_single_bound(nonperiodical_end, time_info, "End", option = "nonperiodicalPredictionEnd")
-    if (is.null(b_start) || is.null(b_end)) {
-      jaspNg::jasp_validation_error("Please supply both 'Start' and 'End' for nonperiodical prediction.")
-    }
-    if (b_end$epoch < b_start$epoch) {
-      jaspNg::jasp_validation_error("'End' must be on or after 'Start'.", option = "nonperiodicalPredictionEnd")
-    }
-    if (isTRUE(time_info$is_date)) {
-      seq_ep <- jaspNg::jasp_make_range_sequence(b_start$epoch, b_end$epoch, nonperiodical_unit)
-      fut_ds <- as.POSIXct(seq_ep, origin = "1970-01-01", tz = "GMT")
+    bounds <- .prophet_parse_nonperiodical_bounds(nonperiodical_start, nonperiodical_end, time_info, require_both = TRUE)
+    seq_ep <- if (isTRUE(time_info$is_date)) {
+      jaspNg::jasp_make_range_sequence(bounds$start$epoch, bounds$end$epoch, nonperiodical_unit)
     } else {
-      step_days <- unname(.PROPHET_UNIT_DAYS[[nonperiodical_unit]] %||% 1.0)
-      seq_t <- seq(from = b_start$display, to = b_end$display, by = step_days)
-      seq_ep <- time_info$ds_origin_sec + (seq_t - time_info$t_origin) * time_info$scale_sec_per_unit
-      fut_ds <- as.POSIXct(seq_ep, origin = "1970-01-01", tz = "GMT")
+      step_days <- unname(jaspNg::JASP_UNIT_TO_DAYS[[nonperiodical_unit]] %||% 1.0)
+      seq_t <- seq(from = bounds$start$display, to = bounds$end$display, by = step_days)
+      time_info$ds_origin_sec + (seq_t - time_info$t_origin) * time_info$scale_sec_per_unit
     }
-    fut_dat <- data.frame(ds = fut_ds)
+    fut_dat <- data.frame(ds = as.POSIXct(seq_ep, origin = "1970-01-01", tz = "GMT"))
   }
 
   # Match future timestamps against full dataset timestamps (rounded to nearest millisecond)
-  ds_all_key <- sprintf("%.0f", as.numeric(as.POSIXct(time_info$ds_posix, tz = "GMT")) * 1000.0)
-  fut_key    <- sprintf("%.0f", as.numeric(as.POSIXct(fut_dat$ds, tz = "GMT")) * 1000.0)
-  idx_match  <- match(fut_key, ds_all_key)
+  ds_key    <- function(x) sprintf("%.0f", as.numeric(as.POSIXct(x, tz = "GMT")) * 1000.0)
+  idx_match <- match(ds_key(fut_dat$ds), ds_key(time_info$ds_posix))
 
   if (identical(mod$growth, "logistic")) {
-    if (isTRUE(use_cap_col) && !is.null(prepared$cap_all)) {
-      if (anyNA(idx_match)) {
-        jaspNg::jasp_validation_error(
-          paste0(
-            "When 'Carrying Capacity' is used in the model, predictions cannot be carried out ",
-            "unless 'Carrying Capacity' is also supplied for the predicted period."
-          ),
-          option = "carryingCapacity"
-        )
+    attach_bound <- function(use_col, col_vals, const_val, label, opt_name) {
+      if (isTRUE(use_col) && !is.null(col_vals)) {
+        if (anyNA(idx_match)) {
+          jaspNg::jasp_validation_error(
+            sprintf("When '%s' is used in the model, predictions cannot be carried out unless '%s' is also supplied for the predicted period.", label, label),
+            option = opt_name
+          )
+        }
+        return(col_vals[idx_match])
       }
-      fut_dat$cap <- prepared$cap_all[idx_match]
-    } else {
-      fut_dat$cap <- rep(as.double(const_cap), nrow(fut_dat))
+      rep(as.double(const_val), nrow(fut_dat))
     }
-
-    if (isTRUE(use_floor_col) && !is.null(prepared$floor_all)) {
-      if (anyNA(idx_match)) {
-        jaspNg::jasp_validation_error(
-          paste0(
-            "When 'Saturating Minimum' is used in the model, predictions cannot be carried out ",
-            "unless 'Saturating Minimum' is also supplied for the predicted period."
-          ),
-          option = "minimum"
-        )
-      }
-      fut_dat$floor <- prepared$floor_all[idx_match]
-    } else {
-      fut_dat$floor <- rep(as.double(const_floor), nrow(fut_dat))
-    }
+    fut_dat$cap   <- attach_bound(use_cap_col, prepared$cap_all, const_cap, "Carrying Capacity", "carryingCapacity")
+    fut_dat$floor <- attach_bound(use_floor_col, prepared$floor_all, const_floor, "Saturating Minimum", "minimum")
   }
 
   reg_names <- names(mod$extra_regressors)
@@ -399,34 +297,27 @@
         option = "covariates"
       )
     }
-    for (rnm in reg_names) {
-      fut_dat[[rnm]] <- prepared$cov_arrays[[rnm]][idx_match]
-    }
+    for (rnm in reg_names) fut_dat[[rnm]] <- prepared$cov_arrays[[rnm]][idx_match]
   }
 
-  mod$interval.width <- as.double(interval_width)
-  mod$uncertainty.samples <- if (identical(fit_bundle$estimation, "mcmc")) {
-    1L
-  } else {
-    as.integer(uncertainty_samples)
-  }
+  mod$interval.width      <- as.double(interval_width)
+  mod$uncertainty.samples <- if (identical(fit_bundle$estimation, "mcmc")) 1L else as.integer(uncertainty_samples)
 
-  pred <- .prophet_with_null_pdf(
-    jaspNg::jasp_with_optional_seed(set_seed, seed, {
-      .prophet_capture_warnings(stats::predict(mod, fut_dat))$value
-    })
+  pred <- .prophet_run_guarded(
+    stats::predict(mod, fut_dat),
+    single_core      = FALSE,
+    capture_warnings = FALSE,
+    set_seed         = set_seed,
+    seed             = seed
   )
 
-  # Ensure *_lower / *_upper columns exist even when uncertainty.samples == 0
-  if (!("yhat_lower" %in% names(pred)))  pred$yhat_lower  <- pred$yhat
-  if (!("yhat_upper" %in% names(pred)))  pred$yhat_upper  <- pred$yhat
-  if (!("trend_lower" %in% names(pred))) pred$trend_lower <- pred$trend
-  if (!("trend_upper" %in% names(pred))) pred$trend_upper <- pred$trend
-
-  cps_key <- sprintf("%.0f", as.numeric(as.POSIXct(mod$changepoints, tz = "GMT")) * 1000.0)
-  pred_key <- sprintf("%.0f", as.numeric(as.POSIXct(pred$ds, tz = "GMT")) * 1000.0)
-  pred$isChangepoint <- pred_key %in% cps_key
-
+  for (base_col in c("yhat", "trend")) {
+    for (suf in c("_lower", "_upper")) {
+      nm <- paste0(base_col, suf)
+      if (!(nm %in% names(pred))) pred[[nm]] <- pred[[base_col]]
+    }
+  }
+  pred$isChangepoint <- ds_key(pred$ds) %in% ds_key(mod$changepoints)
   as.data.frame(pred, stringsAsFactors = FALSE)
 }
 
@@ -442,20 +333,19 @@
   jaspNg::jasp_check_cancelled()
 
   mod <- fit_bundle$model
-  if (period_raw > 3.0 && identical(unit, "years")) {
-    start_ds <- as.POSIXct(mod$history.dates[1L], tz = "GMT")
+  start_ds <- if (period_raw > 3.0 && identical(unit, "years")) {
+    as.POSIXct(mod$history.dates[1L], tz = "GMT")
   } else {
-    start_ds <- as.POSIXct("2018-01-01 00:00:00", tz = "GMT")
+    as.POSIXct("2018-01-01 00:00:00", tz = "GMT")
   }
 
   n_steps <- max(1L, as.integer(round(period_raw)))
-  if (n_steps < 60L) {
-    total_sec <- as.double(period_raw) * unname(.PROPHET_UNIT_DAYS[[unit]] %||% 1.0) * 86400.0
-    start_ep <- as.numeric(start_ds)
-    grid_ep <- seq(start_ep, start_ep + total_sec, length.out = 65L)
-    ds_grid <- as.POSIXct(grid_ep, origin = "1970-01-01", tz = "GMT")
+  ds_grid <- if (n_steps < 60L) {
+    total_sec <- as.double(period_raw) * unname(jaspNg::JASP_UNIT_TO_DAYS[[unit]] %||% 1.0) * 86400.0
+    start_ep  <- as.numeric(start_ds)
+    as.POSIXct(seq(start_ep, start_ep + total_sec, length.out = 65L), origin = "1970-01-01", tz = "GMT")
   } else {
-    ds_grid <- seq(from = start_ds, by = unit, length.out = n_steps + 1L)
+    seq(from = start_ds, by = unit, length.out = n_steps + 1L)
   }
 
   fut_dat <- data.frame(ds = ds_grid)
@@ -463,30 +353,27 @@
     fut_dat$cap <- rep(1.0, nrow(fut_dat))
     if (isTRUE(mod$logistic.floor)) fut_dat$floor <- rep(0.0, nrow(fut_dat))
   }
-  for (rnm in names(mod$extra_regressors)) {
-    fut_dat[[rnm]] <- rep(0.0, nrow(fut_dat))
-  }
+  for (rnm in names(mod$extra_regressors)) fut_dat[[rnm]] <- rep(0.0, nrow(fut_dat))
 
-  mod$interval.width <- as.double(interval_width)
+  mod$interval.width      <- as.double(interval_width)
   mod$uncertainty.samples <- if (identical(fit_bundle$estimation, "mcmc")) 1L else 0L
 
-  pred <- .prophet_with_null_pdf(
-    jaspNg::jasp_with_optional_seed(set_seed, seed, {
-      .prophet_capture_warnings(stats::predict(mod, fut_dat))$value
-    })
+  pred <- .prophet_run_guarded(
+    stats::predict(mod, fut_dat),
+    single_core      = FALSE,
+    capture_warnings = FALSE,
+    set_seed         = set_seed,
+    seed             = seed
   )
 
   vals <- as.double(pred[[seas_name]])
-  lo_col <- paste0(seas_name, "_lower")
-  hi_col <- paste0(seas_name, "_upper")
-  lo <- if (lo_col %in% names(pred)) as.double(pred[[lo_col]]) else vals
-  hi <- if (hi_col %in% names(pred)) as.double(pred[[hi_col]]) else vals
-
+  lo_c <- paste0(seas_name, "_lower")
+  hi_c <- paste0(seas_name, "_upper")
   list(
     ds_epochs = as.numeric(as.POSIXct(pred$ds, tz = "GMT")),
     values    = vals,
-    lower     = lo,
-    upper     = hi
+    lower     = if (lo_c %in% names(pred)) as.double(pred[[lo_c]]) else vals,
+    upper     = if (hi_c %in% names(pred)) as.double(pred[[hi_c]]) else vals
   )
 }
 
@@ -504,59 +391,107 @@
   jaspNg::jasp_check_cancelled()
 
   mod <- fit_bundle$model
-  mod$interval.width <- as.double(interval_width)
-  mod$uncertainty.samples <- if (identical(fit_bundle$estimation, "mcmc")) {
-    1L
-  } else {
-    as.integer(uncertainty_samples)
-  }
+  mod$interval.width      <- as.double(interval_width)
+  mod$uncertainty.samples <- if (identical(fit_bundle$estimation, "mcmc")) 1L else as.integer(uncertainty_samples)
 
-  cv_res <- .prophet_with_single_core(.prophet_with_null_pdf(
-    jaspNg::jasp_with_optional_seed(set_seed, seed, {
-      .prophet_capture_warnings(
-        prophet::cross_validation(
-          model   = mod,
-          horizon = as.numeric(horizon),
-          units   = unit,
-          period  = as.numeric(period),
-          initial = as.numeric(initial)
-        )
-      )
-    })
-  ))
-
-  list(
-    cv       = as.data.frame(cv_res$value, stringsAsFactors = FALSE),
-    warnings = cv_res$warnings
+  cv_res <- .prophet_run_guarded(
+    prophet::cross_validation(
+      model   = mod,
+      horizon = as.numeric(horizon),
+      units   = unit,
+      period  = as.numeric(period),
+      initial = as.numeric(initial)
+    ),
+    single_core      = TRUE,
+    capture_warnings = TRUE,
+    set_seed         = set_seed,
+    seed             = seed
   )
+
+  list(cv = as.data.frame(cv_res$value, stringsAsFactors = FALSE), warnings = cv_res$warnings)
 }
 
-# ── MCMC Posterior Summary Helper (Zero External Pointers!) ───────────────────
+# ── MCMC Posterior Summary & Table Schema Helpers ─────────────────────────────
 
 .prophet_monitor_summary <- function(draws_array, ci_level) {
   if (is.null(draws_array)) return(NULL)
   alpha <- (1.0 - as.double(ci_level)) / 2.0
-  probs <- c(alpha, 1.0 - alpha)
-  mon <- .prophet_capture_warnings(
-    as.data.frame(rstan::monitor(draws_array, warmup = 0L, probs = probs, print = FALSE))
-  )$value
-  # Identify the two quantile columns robustly regardless of percentage rounding
+  mon <- jaspNg::jasp_with_sandbox_guards(
+    as.data.frame(rstan::monitor(draws_array, warmup = 0L, probs = c(alpha, 1.0 - alpha), print = FALSE)),
+    single_core = FALSE, null_device = FALSE, quiet = TRUE, suppress_warnings = TRUE
+  )
   q_cols <- grep("%$", colnames(mon), value = TRUE)
-  lo_col <- q_cols[1L]
-  hi_col <- q_cols[length(q_cols)]
-  out <- data.frame(
+  data.frame(
     mean     = as.double(mon[["mean"]]),
     sd       = as.double(mon[["sd"]]),
-    lower    = as.double(mon[[lo_col]]),
-    upper    = as.double(mon[[hi_col]]),
+    lower    = as.double(mon[[q_cols[1L]]]),
+    upper    = as.double(mon[[q_cols[length(q_cols)]]]),
     rhat     = as.double(mon[["Rhat"]]),
     bulk_ess = as.double(mon[["Bulk_ESS"]]),
     tail_ess = as.double(mon[["Tail_ESS"]]),
     row.names = rownames(mon),
     stringsAsFactors = FALSE
   )
-  out
 }
+
+.prophet_perf_metrics <- function(cv_df, metrics, rolling_window = 0) {
+  jaspNg::jasp_with_sandbox_guards(
+    prophet::performance_metrics(df = cv_df, metrics = metrics, rolling_window = rolling_window),
+    single_core = FALSE, null_device = FALSE, quiet = TRUE, suppress_warnings = TRUE
+  )
+}
+
+.prophet_map_summary_cols <- function() {
+  list(
+    jaspNg::jasp_col("k", "Growth rate (k)", "number"),
+    jaspNg::jasp_col("m", "Offset (m)", "number"),
+    jaspNg::jasp_col("sigmaObs", "Residual SD (\u03C3)", "number")
+  )
+}
+
+.prophet_mcmc_summary_cols <- function(ci_pct, lead_cols = list(), include_diag = TRUE, stat_overtitle = NULL) {
+  ov_ci <- sprintf("%d%% CI", as.integer(ci_pct))
+  c(
+    lead_cols,
+    list(
+      jaspNg::jasp_col("mean", "Mean", "number", overtitle = stat_overtitle),
+      jaspNg::jasp_col("sd", "SD", "number", overtitle = stat_overtitle),
+      jaspNg::jasp_col("lowerCri", "Lower", "number", overtitle = ov_ci),
+      jaspNg::jasp_col("upperCri", "Upper", "number", overtitle = ov_ci)
+    ),
+    if (isTRUE(include_diag)) list(
+      jaspNg::jasp_col("rhat", "R-hat", "number"),
+      jaspNg::jasp_col("bulkEss", "ESS (bulk)", "int"),
+      jaspNg::jasp_col("tailEss", "ESS (tail)", "int")
+    )
+  )
+}
+
+.prophet_mcmc_row <- function(rm, lead = list(), include_diag = TRUE) {
+  stat_fields <- if (!is.null(rm)) {
+    c(
+      list(
+        mean     = jaspNg::jasp_cell_num(rm$mean),
+        sd       = jaspNg::jasp_cell_num(rm$sd),
+        lowerCri = jaspNg::jasp_cell_num(rm$lower),
+        upperCri = jaspNg::jasp_cell_num(rm$upper)
+      ),
+      if (isTRUE(include_diag)) list(
+        rhat    = jaspNg::jasp_cell_num(rm$rhat),
+        bulkEss = jaspNg::jasp_cell_int(rm$bulk_ess),
+        tailEss = jaspNg::jasp_cell_int(rm$tail_ess)
+      )
+    )
+  } else {
+    c(
+      list(mean = NULL, sd = NULL, lowerCri = NULL, upperCri = NULL),
+      if (isTRUE(include_diag)) list(rhat = NULL, bulkEss = NULL, tailEss = NULL)
+    )
+  }
+  c(lead, stat_fields)
+}
+
+.prophet_cap_first <- function(s) paste0(toupper(substr(s, 1L, 1L)), substring(s, 2L))
 
 # ── Main Exported Analysis (`Prophet`) ────────────────────────────────────────
 
@@ -570,42 +505,30 @@ Prophet <- jaspNg::jasp_analysis(
 
   report <- jaspNg::jasp_report()
 
-  dep_col  <- as.character(opts$dependent %||% "")[1L]
-  time_col <- as.character(opts$time %||% "")[1L]
-  cap_col  <- if (identical(opts$growth, "logistic")) as.character(opts$carrying_capacity %||% "")[1L] else ""
-  fl_col   <- if (identical(opts$growth, "logistic")) as.character(opts$minimum %||% "")[1L] else ""
-  cp_col   <- as.character(opts$changepoints %||% "")[1L]
-  hist_col <- as.character(opts$history_indicator %||% "")[1L]
+  dep_col  <- jaspNg::jasp_cell_str(opts$dependent, default = "")
+  time_col <- jaspNg::jasp_cell_str(opts$time, default = "")
+  cap_col  <- if (identical(opts$growth, "logistic")) jaspNg::jasp_cell_str(opts$carrying_capacity, default = "") else ""
+  fl_col   <- if (identical(opts$growth, "logistic")) jaspNg::jasp_cell_str(opts$minimum, default = "") else ""
+  cp_col   <- jaspNg::jasp_cell_str(opts$changepoints, default = "")
+  hist_col <- jaspNg::jasp_cell_str(opts$history_indicator, default = "")
   cov_cols <- unique(as.character(opts$covariates %||% character(0)))
   cov_cols <- cov_cols[!is.na(cov_cols) & nzchar(cov_cols)]
 
-  ready <- if (identical(opts$growth, "logistic")) {
-    nzchar(dep_col) && nzchar(time_col) &&
-      (nzchar(cap_col) || opts$logistic_growth_carrying_capacity != opts$logistic_growth_saturating_min)
-  } else {
-    nzchar(dep_col) && nzchar(time_col)
-  }
+  ready <- nzchar(dep_col) && nzchar(time_col) && (
+    !identical(opts$growth, "logistic") ||
+      nzchar(cap_col) || opts$logistic_growth_carrying_capacity != opts$logistic_growth_saturating_min
+  )
 
   ci_pct <- as.integer(round(as.double(opts$ci_level) * 100.0))
   cit_fn <- jaspNg::jasp_footnote("fn_cit", .PROPHET_CITATION)
 
   if (!isTRUE(ready)) {
     if (identical(opts$estimation, "mcmc")) {
-      ov <- sprintf("%d%% CI", ci_pct)
       report$table(
         "model_summary",
         "Posterior Summary Table",
-        columns = list(
-          jaspNg::jasp_col("par", "Parameter", "string"),
-          jaspNg::jasp_col("mean", "Mean", "number"),
-          jaspNg::jasp_col("sd", "SD", "number"),
-          jaspNg::jasp_col("lowerCri", "Lower", "number", overtitle = ov),
-          jaspNg::jasp_col("upperCri", "Upper", "number", overtitle = ov),
-          jaspNg::jasp_col("rhat", "R-hat", "number"),
-          jaspNg::jasp_col("bulkEss", "ESS (bulk)", "int"),
-          jaspNg::jasp_col("tailEss", "ESS (tail)", "int")
-        ),
-        rows = list(),
+        columns   = .prophet_mcmc_summary_cols(ci_pct, list(jaspNg::jasp_col("par", "Parameter", "string"))),
+        rows      = list(),
         footnotes = list(
           jaspNg::jasp_footnote(
             "fn_mcmc_hint",
@@ -619,17 +542,8 @@ Prophet <- jaspNg::jasp_analysis(
         )
       )
     } else {
-      report$table(
-        "model_summary",
-        "Parameter Estimates Table",
-        columns = list(
-          jaspNg::jasp_col("k", "Growth rate (k)", "number"),
-          jaspNg::jasp_col("m", "Offset (m)", "number"),
-          jaspNg::jasp_col("sigmaObs", "Residual SD (\u03C3)", "number")
-        ),
-        rows = list(),
-        footnotes = list(cit_fn)
-      )
+      report$table("model_summary", "Parameter Estimates Table",
+                   columns = .prophet_map_summary_cols(), rows = list(), footnotes = list(cit_fn))
     }
     return(report)
   }
@@ -667,25 +581,12 @@ Prophet <- jaspNg::jasp_analysis(
   reg_specs  <- .prophet_build_regressor_specs(opts, cov_alias)
 
   # Validate nonperiodical prediction date bounds early if supplied
-  if (identical(opts$prediction_type, "nonperiodicalPrediction") &&
-      nzchar(trimws(opts$nonperiodical_prediction_start)) &&
-      nzchar(trimws(opts$nonperiodical_prediction_end))) {
-    b_s <- .prophet_parse_single_bound(
-      opts$nonperiodical_prediction_start, prepared$time_info,
-      "Start' for nonperiodical prediction", option = "nonperiodicalPredictionStart"
+  if (identical(opts$prediction_type, "nonperiodicalPrediction")) {
+    .prophet_parse_nonperiodical_bounds(
+      opts$nonperiodical_prediction_start, opts$nonperiodical_prediction_end,
+      prepared$time_info, require_both = FALSE
     )
-    b_e <- .prophet_parse_single_bound(
-      opts$nonperiodical_prediction_end, prepared$time_info,
-      "End' for nonperiodical prediction", option = "nonperiodicalPredictionEnd"
-    )
-    if (b_e$epoch < b_s$epoch) {
-      jaspNg::jasp_validation_error("'End' must be on or after 'Start'.", option = "nonperiodicalPredictionEnd")
-    }
   }
-
-  yearly_s <- .prophet_normalize_builtin_seasonality(opts$yearly_seasonality)
-  weekly_s <- .prophet_normalize_builtin_seasonality(opts$weekly_seasonality)
-  daily_s  <- .prophet_normalize_builtin_seasonality(opts$daily_seasonality)
 
   # Step 2: Fit Prophet model (cached independently of display/CI/prediction/plot options!)
   fit_bundle <- tryCatch(
@@ -700,9 +601,9 @@ Prophet <- jaspNg::jasp_analysis(
       max_changepoints        = as.integer(opts$max_changepoints),
       changepoint_range       = as.double(opts$changepoint_range),
       changepoint_prior_scale = as.double(opts$changepoint_prior_scale),
-      yearly_seasonality      = yearly_s,
-      weekly_seasonality      = weekly_s,
-      daily_seasonality       = daily_s,
+      yearly_seasonality      = .prophet_normalize_builtin_seasonality(opts$yearly_seasonality),
+      weekly_seasonality      = .prophet_normalize_builtin_seasonality(opts$weekly_seasonality),
+      daily_seasonality       = .prophet_normalize_builtin_seasonality(opts$daily_seasonality),
       seasonalities_spec      = seas_specs,
       regressors_spec         = reg_specs,
       estimation              = opts$estimation,
@@ -742,195 +643,132 @@ Prophet <- jaspNg::jasp_analysis(
       h_range <- .prophet_parse_optional_range(
         opts$history_plot_range, opts$history_plot_start, opts$history_plot_end, time_info
       )
-      h_chart <- .prophet_plot_history(
-        t_display  = time_info$t_display[h_mask],
-        y          = prepared$y_all[h_mask],
-        row_ids    = prepared$row_ids[h_mask],
-        is_date    = time_info$is_date,
-        time_meta  = time_info$time_meta,
-        time_label = time_label,
-        dep_label  = dep_label,
-        plot_type  = opts$history_plot_type,
-        x_range    = h_range
+      report$plot(
+        "history_plot", "History Plot",
+        .prophet_plot_history(
+          t_display  = time_info$t_display[h_mask],
+          y          = prepared$y_all[h_mask],
+          row_ids    = prepared$row_ids[h_mask],
+          is_date    = time_info$is_date,
+          time_meta  = time_info$time_meta,
+          time_label = time_label,
+          dep_label  = dep_label,
+          plot_type  = opts$history_plot_type,
+          x_range    = h_range
+        )
       )
-      report$plot("history_plot", "History Plot", h_chart)
     }, error = function(e) {
       report$callout("history_plot_error", conditionMessage(e), level = "error", title = "History Plot")
     })
   }
 
   # ── 2. Model Summary Table (MAP or MCMC) ───────────────────────────────────
-  t_scale_days <- as.numeric(mod$t.scale, units = "secs") / 86400.0
-  scale_fn <- jaspNg::jasp_footnote(
-    "fn_scale",
-    sprintf(
-      "Parameters are estimated on Prophet's internal scaled coordinates (y_scale = %.4g, t_scale = %.4g days).",
-      as.double(mod$y.scale), t_scale_days
-    )
-  )
-  summary_fns <- list(scale_fn, cit_fn)
-  if (is_mcmc && fit_bundle$n_divergent > 0L) {
-    summary_fns[[length(summary_fns) + 1L]] <- jaspNg::jasp_footnote(
+  t_scale_sec <- as.numeric(mod$t.scale, units = "secs")
+  summary_fns <- c(
+    list(
+      jaspNg::jasp_footnote(
+        "fn_scale",
+        sprintf(
+          "Parameters are estimated on Prophet's internal scaled coordinates (y_scale = %.4g, t_scale = %.4g days).",
+          as.double(mod$y.scale), t_scale_sec / 86400.0
+        )
+      ),
+      cit_fn
+    ),
+    if (is_mcmc && fit_bundle$n_divergent > 0L) list(jaspNg::jasp_footnote(
       "fn_div",
       sprintf(
         "Stan reported %d divergent transition(s) after warmup; consider increasing MCMC samples or adjusting priors.",
         fit_bundle$n_divergent
       )
-    )
-  }
-  if (length(fit_bundle$warnings) > 0L) {
-    for (wi in seq_along(fit_bundle$warnings)) {
-      summary_fns[[length(summary_fns) + 1L]] <- jaspNg::jasp_footnote(
-        paste0("fn_warn_", wi),
-        fit_bundle$warnings[wi]
-      )
-    }
-  }
+    )),
+    as.list(fit_bundle$warnings)
+  )
+
+  base_export <- list(
+    estimation    = opts$estimation,
+    growth        = opts$growth,
+    yScale        = as.double(mod$y.scale),
+    tScaleSeconds = t_scale_sec
+  )
 
   if (!is_mcmc) {
-    k_val   <- as.double(mod$params$k[1L])
-    m_val   <- as.double(mod$params$m[1L])
-    sig_val <- as.double(mod$params$sigma_obs[1L])
+    k_val   <- jaspNg::jasp_cell_num(mod$params$k[1L])
+    m_val   <- jaspNg::jasp_cell_num(mod$params$m[1L])
+    sig_val <- jaspNg::jasp_cell_num(mod$params$sigma_obs[1L])
     report$table(
       "model_summary",
       "Parameter Estimates Table",
-      columns = list(
-        jaspNg::jasp_col("k", "Growth rate (k)", "number"),
-        jaspNg::jasp_col("m", "Offset (m)", "number"),
-        jaspNg::jasp_col("sigmaObs", "Residual SD (\u03C3)", "number")
-      ),
-      rows = list(list(k = k_val, m = m_val, sigmaObs = sig_val)),
+      columns   = .prophet_map_summary_cols(),
+      rows      = list(list(k = k_val, m = m_val, sigmaObs = sig_val)),
       footnotes = summary_fns,
-      export = list(
-        estimation    = "map",
-        growth        = opts$growth,
-        yScale        = as.double(mod$y.scale),
-        tScaleSeconds = as.numeric(mod$t.scale, units = "secs"),
-        k             = k_val,
-        m             = m_val,
-        sigmaObs      = sig_val
-      )
+      export    = c(base_export, list(k = k_val, m = m_val, sigmaObs = sig_val))
     )
   } else {
-    ov <- sprintf("%d%% CI", ci_pct)
     par_keys   <- c("k", "m", "sigma_obs")
     par_labels <- c("Growth rate (k)", "Offset (m)", "Residual SD (\u03C3)")
-    mcmc_rows  <- vector("list", length(par_keys))
-    export_pars <- list()
-    for (pi in seq_along(par_keys)) {
-      pk <- par_keys[pi]
-      row_m <- mon_df[pk, , drop = FALSE]
-      b_ess <- if (is.finite(row_m$bulk_ess)) as.integer(round(row_m$bulk_ess)) else NA_integer_
-      t_ess <- if (is.finite(row_m$tail_ess)) as.integer(round(row_m$tail_ess)) else NA_integer_
-      mcmc_rows[[pi]] <- list(
-        par      = par_labels[pi],
-        mean     = as.double(row_m$mean),
-        sd       = as.double(row_m$sd),
-        lowerCri = as.double(row_m$lower),
-        upperCri = as.double(row_m$upper),
-        rhat     = as.double(row_m$rhat),
-        bulkEss  = b_ess,
-        tailEss  = t_ess
+    mcmc_rows  <- lapply(seq_along(par_keys), function(pi) {
+      .prophet_mcmc_row(mon_df[par_keys[pi], , drop = FALSE], lead = list(par = par_labels[pi]))
+    })
+    export_pars <- stats::setNames(lapply(par_keys, function(pk) {
+      rm <- mon_df[pk, , drop = FALSE]
+      list(
+        mean    = jaspNg::jasp_cell_num(rm$mean),
+        sd      = jaspNg::jasp_cell_num(rm$sd),
+        lower   = jaspNg::jasp_cell_num(rm$lower),
+        upper   = jaspNg::jasp_cell_num(rm$upper),
+        rhat    = jaspNg::jasp_cell_num(rm$rhat),
+        bulkEss = jaspNg::jasp_cell_int(rm$bulk_ess),
+        tailEss = jaspNg::jasp_cell_int(rm$tail_ess)
       )
-      export_pars[[pk]] <- list(
-        mean = as.double(row_m$mean), sd = as.double(row_m$sd),
-        lower = as.double(row_m$lower), upper = as.double(row_m$upper),
-        rhat = as.double(row_m$rhat), bulkEss = b_ess, tailEss = t_ess
-      )
-    }
+    }), par_keys)
+
     report$table(
       "model_summary",
       "Posterior Summary Table",
-      columns = list(
-        jaspNg::jasp_col("par", "Parameter", "string"),
-        jaspNg::jasp_col("mean", "Mean", "number"),
-        jaspNg::jasp_col("sd", "SD", "number"),
-        jaspNg::jasp_col("lowerCri", "Lower", "number", overtitle = ov),
-        jaspNg::jasp_col("upperCri", "Upper", "number", overtitle = ov),
-        jaspNg::jasp_col("rhat", "R-hat", "number"),
-        jaspNg::jasp_col("bulkEss", "ESS (bulk)", "int"),
-        jaspNg::jasp_col("tailEss", "ESS (tail)", "int")
-      ),
-      rows = mcmc_rows,
+      columns   = .prophet_mcmc_summary_cols(ci_pct, list(jaspNg::jasp_col("par", "Parameter", "string"))),
+      rows      = mcmc_rows,
       footnotes = summary_fns,
-      export = list(
-        estimation    = "mcmc",
-        growth        = opts$growth,
-        yScale        = as.double(mod$y.scale),
-        tScaleSeconds = as.numeric(mod$t.scale, units = "secs"),
-        k             = export_pars[["k"]],
-        m             = export_pars[["m"]],
-        sigmaObs      = export_pars[["sigma_obs"]]
-      )
+      export    = c(base_export, list(k = export_pars[["k"]], m = export_pars[["m"]], sigmaObs = export_pars[["sigma_obs"]]))
     )
   }
 
   # Optional Covariate Estimates / Posterior Summary Table
   if (length(reg_specs) > 0L) {
     beta_names <- fit_bundle$beta_names
+    cov_lead_cols <- list(
+      jaspNg::jasp_col("covariate", "Covariate", "string"),
+      jaspNg::jasp_col("mode", "Mode", "string")
+    )
     if (!is_mcmc) {
       beta_mat <- mod$params$beta
-      cov_rows <- lapply(reg_specs, function(reg) {
-        j_col <- match(reg$safe, beta_names)
-        b_val <- if (!is.na(j_col) && j_col <= ncol(beta_mat)) as.double(beta_mat[1L, j_col]) else NA_real_
-        list(
-          covariate = unname(cov_labels[[reg$orig]]),
-          mode      = paste0(toupper(substr(reg$mode, 1L, 1L)), substring(reg$mode, 2L)),
-          beta      = b_val
-        )
-      })
+      cov_df <- data.frame(
+        covariate = vapply(reg_specs, function(r) unname(cov_labels[[r$orig]]), character(1L)),
+        mode      = vapply(reg_specs, function(r) .prophet_cap_first(r$mode), character(1L)),
+        beta      = vapply(reg_specs, function(r) {
+          j_col <- match(r$safe, beta_names)
+          if (!is.na(j_col) && j_col <= ncol(beta_mat)) as.double(beta_mat[1L, j_col]) else NA_real_
+        }, double(1L)),
+        stringsAsFactors = FALSE
+      )
       report$table(
         "covariate_summary",
         "Covariate Estimates Table",
-        columns = list(
-          jaspNg::jasp_col("covariate", "Covariate", "string"),
-          jaspNg::jasp_col("mode", "Mode", "string"),
-          jaspNg::jasp_col("beta", "Coefficient (\u03B2)", "number")
-        ),
-        rows = cov_rows
+        columns = c(cov_lead_cols, list(jaspNg::jasp_col("beta", "Coefficient (\u03B2)", "number"))),
+        rows    = jaspNg::jasp_df_to_rows(cov_df)
       )
     } else if (!is.null(mon_df)) {
-      ov <- sprintf("%d%% CI", ci_pct)
       cov_rows <- lapply(reg_specs, function(reg) {
         j_col <- match(reg$safe, beta_names)
         b_key <- if (!is.na(j_col)) sprintf("beta[%d]", j_col) else ""
-        if (nzchar(b_key) && b_key %in% rownames(mon_df)) {
-          rm <- mon_df[b_key, , drop = FALSE]
-          list(
-            covariate = unname(cov_labels[[reg$orig]]),
-            mode      = paste0(toupper(substr(reg$mode, 1L, 1L)), substring(reg$mode, 2L)),
-            mean      = as.double(rm$mean),
-            sd        = as.double(rm$sd),
-            lowerCri  = as.double(rm$lower),
-            upperCri  = as.double(rm$upper),
-            rhat      = as.double(rm$rhat),
-            bulkEss   = if (is.finite(rm$bulk_ess)) as.integer(round(rm$bulk_ess)) else NA_integer_,
-            tailEss   = if (is.finite(rm$tail_ess)) as.integer(round(rm$tail_ess)) else NA_integer_
-          )
-        } else {
-          list(
-            covariate = unname(cov_labels[[reg$orig]]),
-            mode      = paste0(toupper(substr(reg$mode, 1L, 1L)), substring(reg$mode, 2L)),
-            mean = NA_real_, sd = NA_real_, lowerCri = NA_real_, upperCri = NA_real_,
-            rhat = NA_real_, bulkEss = NA_integer_, tailEss = NA_integer_
-          )
-        }
+        rm    <- if (nzchar(b_key) && b_key %in% rownames(mon_df)) mon_df[b_key, , drop = FALSE] else NULL
+        .prophet_mcmc_row(rm, lead = list(covariate = unname(cov_labels[[reg$orig]]), mode = .prophet_cap_first(reg$mode)))
       })
       report$table(
         "covariate_summary",
         "Covariate Posterior Summary Table",
-        columns = list(
-          jaspNg::jasp_col("covariate", "Covariate", "string"),
-          jaspNg::jasp_col("mode", "Mode", "string"),
-          jaspNg::jasp_col("mean", "Mean", "number"),
-          jaspNg::jasp_col("sd", "SD", "number"),
-          jaspNg::jasp_col("lowerCri", "Lower", "number", overtitle = ov),
-          jaspNg::jasp_col("upperCri", "Upper", "number", overtitle = ov),
-          jaspNg::jasp_col("rhat", "R-hat", "number"),
-          jaspNg::jasp_col("bulkEss", "ESS (bulk)", "int"),
-          jaspNg::jasp_col("tailEss", "ESS (tail)", "int")
-        ),
-        rows = cov_rows
+        columns = .prophet_mcmc_summary_cols(ci_pct, cov_lead_cols),
+        rows    = cov_rows
       )
     }
   }
@@ -939,14 +777,17 @@ Prophet <- jaspNg::jasp_analysis(
   has_real_cps <- length(mod$changepoints) > 0L && as.integer(mod$n.changepoints) > 0L
   if (isTRUE(opts$change_point_table)) {
     cp_strs <- if (has_real_cps) .prophet_format_ds_table(mod$changepoints, time_info) else character(0)
-    cp_fns  <- list(cit_fn)
-    if (!has_real_cps) {
-      cp_fns <- c(list(jaspNg::jasp_footnote("fn_no_cp", "No changepoints were estimated for this model.")), cp_fns)
-    }
+    cp_fns  <- c(
+      if (!has_real_cps) list(jaspNg::jasp_footnote("fn_no_cp", "No changepoints were estimated for this model.")),
+      list(cit_fn)
+    )
 
     if (!is_mcmc) {
-      deltas <- if (has_real_cps) as.double(mod$params$delta[1L, seq_along(cp_strs)]) else numeric(0)
-      cp_rows <- lapply(seq_along(cp_strs), function(i) list(ds = cp_strs[i], delta = deltas[i]))
+      cp_df <- data.frame(
+        ds    = cp_strs,
+        delta = if (has_real_cps) as.double(mod$params$delta[1L, seq_along(cp_strs)]) else numeric(0),
+        stringsAsFactors = FALSE
+      )
       report$table(
         "changepoint_table",
         "Changepoint Estimates Table",
@@ -954,37 +795,27 @@ Prophet <- jaspNg::jasp_analysis(
           jaspNg::jasp_col("ds", "Changepoint", "string"),
           jaspNg::jasp_col("delta", "Change in growth rate (\u03B4)", "number")
         ),
-        rows = cp_rows,
+        rows      = jaspNg::jasp_df_to_rows(cp_df),
         footnotes = cp_fns
       )
     } else {
-      ov_d  <- "Change in growth rate (\u03B4)"
-      ov_ci <- sprintf("%d%% CI", ci_pct)
       cp_rows <- list()
       if (has_real_cps && !is.null(mon_df)) {
         d_rows <- mon_df[startsWith(rownames(mon_df), "delta"), , drop = FALSE]
-        n_cp <- min(length(cp_strs), nrow(d_rows))
-        cp_rows <- lapply(seq_len(n_cp), function(i) {
-          list(
-            ds       = cp_strs[i],
-            mean     = as.double(d_rows$mean[i]),
-            sd       = as.double(d_rows$sd[i]),
-            lowerCri = as.double(d_rows$lower[i]),
-            upperCri = as.double(d_rows$upper[i])
-          )
+        cp_rows <- lapply(seq_len(min(length(cp_strs), nrow(d_rows))), function(i) {
+          .prophet_mcmc_row(d_rows[i, , drop = FALSE], lead = list(ds = cp_strs[i]), include_diag = FALSE)
         })
       }
       report$table(
         "changepoint_table",
         "Changepoint Posterior Summary Table",
-        columns = list(
-          jaspNg::jasp_col("ds", "Changepoint", "string"),
-          jaspNg::jasp_col("mean", "Mean", "number", overtitle = ov_d),
-          jaspNg::jasp_col("sd", "SD", "number", overtitle = ov_d),
-          jaspNg::jasp_col("lowerCri", "Lower", "number", overtitle = ov_ci),
-          jaspNg::jasp_col("upperCri", "Upper", "number", overtitle = ov_ci)
+        columns = .prophet_mcmc_summary_cols(
+          ci_pct,
+          lead_cols      = list(jaspNg::jasp_col("ds", "Changepoint", "string")),
+          include_diag   = FALSE,
+          stat_overtitle = "Change in growth rate (\u03B4)"
         ),
-        rows = cp_rows,
+        rows      = cp_rows,
         footnotes = cp_fns
       )
     }
@@ -996,11 +827,10 @@ Prophet <- jaspNg::jasp_analysis(
   has_nonperiodical_pred <- identical(opts$prediction_type, "nonperiodicalPrediction") &&
     nzchar(trimws(opts$nonperiodical_prediction_start)) &&
     nzchar(trimws(opts$nonperiodical_prediction_end))
-  need_predictions <- isTRUE(has_periodical_pred) || isTRUE(has_nonperiodical_pred)
 
   pred_df  <- NULL
   pred_err <- NULL
-  if (isTRUE(need_predictions)) {
+  if (isTRUE(has_periodical_pred) || isTRUE(has_nonperiodical_pred)) {
     pred_df <- tryCatch(
       .prophet_predict_step(
         fit_bundle          = fit_bundle,
@@ -1031,11 +861,7 @@ Prophet <- jaspNg::jasp_analysis(
 
   if (isTRUE(opts$save_predictions) && !is.null(pred_df)) {
     export_df <- data.frame(
-      ds                   = if (isTRUE(time_info$is_date)) {
-        .prophet_format_ds_table(pred_df$ds, time_info)
-      } else {
-        .prophet_ds_to_display(pred_df$ds, time_info)
-      },
+      ds                   = if (isTRUE(time_info$is_date)) .prophet_format_ds_table(pred_df$ds, time_info) else .prophet_ds_to_display(pred_df$ds, time_info),
       trend                = as.double(pred_df$trend),
       trend_lower          = as.double(pred_df$trend_lower),
       trend_upper          = as.double(pred_df$trend_upper),
@@ -1047,42 +873,28 @@ Prophet <- jaspNg::jasp_analysis(
       stringsAsFactors     = FALSE,
       check.names          = FALSE
     )
-    col_types <- stats::setNames(
-      c(if (isTRUE(time_info$is_date)) "nominal" else "scale", rep("scale", ncol(export_df) - 1L)),
-      names(export_df)
-    )
-    if ("cap" %in% names(pred_df)) {
-      export_df[["cap"]] <- as.double(pred_df$cap)
-      col_types[["cap"]] <- "scale"
-    }
-    if ("floor" %in% names(pred_df)) {
-      export_df[["floor"]] <- as.double(pred_df$floor)
-      col_types[["floor"]] <- "scale"
-    }
-    for (snm in names(mod$seasonalities)) {
-      if (snm %in% names(pred_df) && !(snm %in% names(export_df))) {
-        export_df[[snm]] <- as.double(pred_df[[snm]])
-        col_types[[snm]] <- "scale"
+    for (extra_col in c("cap", "floor", names(mod$seasonalities))) {
+      if ((extra_col %in% names(pred_df)) && !(extra_col %in% names(export_df))) {
+        export_df[[extra_col]] <- as.double(pred_df[[extra_col]])
       }
     }
     for (reg in reg_specs) {
       clean_r <- unname(cov_labels[[reg$orig]])
-      if (reg$safe %in% names(pred_df) && !(clean_r %in% names(export_df))) {
+      if ((reg$safe %in% names(pred_df)) && !(clean_r %in% names(export_df))) {
         export_df[[clean_r]] <- as.double(pred_df[[reg$safe]])
-        col_types[[clean_r]] <- "scale"
       }
     }
+    col_types <- stats::setNames(
+      c(if (isTRUE(time_info$is_date)) "nominal" else "scale", rep("scale", ncol(export_df) - 1L)),
+      names(export_df)
+    )
 
-    ds_title <- trimws(as.character(opts$predictions_dataset_title %||% "")[1L])
-    if (!nzchar(ds_title)) ds_title <- "Prophet Predictions"
     report$output_dataset(
       key          = "predictions",
-      title        = ds_title,
+      title        = jaspNg::jasp_cell_str(opts$predictions_dataset_title, default = "Prophet Predictions"),
       data         = export_df,
-      description  = sprintf(
-        "Prophet forecast predictions (%d timestamps; %s growth, %s).",
-        nrow(export_df), opts$growth, toupper(opts$estimation)
-      ),
+      description  = sprintf("Prophet forecast predictions (%d timestamps; %s growth, %s).",
+                             nrow(export_df), opts$growth, toupper(opts$estimation)),
       column_types = as.list(col_types),
       commit       = "auto"
     )
@@ -1114,20 +926,17 @@ Prophet <- jaspNg::jasp_analysis(
   }
 
   if (isTRUE(opts$cross_validation) && isTRUE(opts$performance_metrics)) {
-    ev_cols <- list(jaspNg::jasp_col("horizon", "Horizon", "number"))
-    req_metrics <- character(0)
-    if (isTRUE(opts$performance_metrics_mse)) {
-      ev_cols[[length(ev_cols) + 1L]] <- jaspNg::jasp_col("mse", "MSE", "number")
-      req_metrics <- c(req_metrics, "mse")
-    }
-    if (isTRUE(opts$performance_metrics_rmse)) {
-      ev_cols[[length(ev_cols) + 1L]] <- jaspNg::jasp_col("rmse", "RMSE", "number")
-      req_metrics <- c(req_metrics, "rmse")
-    }
-    if (isTRUE(opts$performance_metrics_mape)) {
-      ev_cols[[length(ev_cols) + 1L]] <- jaspNg::jasp_col("mape", "MAPE", "percent")
-      req_metrics <- c(req_metrics, "mape")
-    }
+    metric_defs <- list(
+      list(flag = isTRUE(opts$performance_metrics_mse),  key = "mse",  label = "MSE",  type = "number"),
+      list(flag = isTRUE(opts$performance_metrics_rmse), key = "rmse", label = "RMSE", type = "number"),
+      list(flag = isTRUE(opts$performance_metrics_mape), key = "mape", label = "MAPE", type = "percent")
+    )
+    active_defs <- Filter(function(d) d$flag, metric_defs)
+    req_metrics <- vapply(active_defs, `[[`, character(1L), "key")
+    ev_cols     <- c(
+      list(jaspNg::jasp_col("horizon", "Horizon", "number")),
+      lapply(active_defs, function(d) jaspNg::jasp_col(d$key, d$label, d$type))
+    )
 
     ev_rows <- list()
     ev_fns  <- list(cit_fn)
@@ -1135,40 +944,23 @@ Prophet <- jaspNg::jasp_analysis(
       ev_fns <- c(list(jaspNg::jasp_footnote("fn_cv_err", cv_err)), ev_fns)
     } else if (!is.null(cv_df) && length(req_metrics) > 0L) {
       pm_res <- tryCatch(
-        .prophet_capture_warnings(
-          prophet::performance_metrics(df = cv_df, metrics = req_metrics, rolling_window = 0)
-        )$value,
+        .prophet_perf_metrics(cv_df, metrics = req_metrics, rolling_window = 0),
         error = function(e) {
           ev_fns <<- c(list(jaspNg::jasp_footnote("fn_pm_err", conditionMessage(e))), ev_fns)
           NULL
         }
       )
       if (is.null(pm_res) && identical(req_metrics, "mape")) {
-        ev_fns <- c(
-          list(jaspNg::jasp_footnote("fn_mape_zero", "MAPE skipped because observed values are close to 0.")),
-          ev_fns
-        )
+        ev_fns <- c(list(jaspNg::jasp_footnote("fn_mape_zero", "MAPE skipped because observed values are close to 0.")), ev_fns)
       } else if (!is.null(pm_res) && nrow(pm_res) > 0L) {
         if ("mape" %in% req_metrics && !("mape" %in% names(pm_res))) {
-          ev_fns <- c(
-            list(jaspNg::jasp_footnote("fn_mape_zero", "MAPE skipped because observed values are close to 0.")),
-            ev_fns
-          )
+          ev_fns <- c(list(jaspNg::jasp_footnote("fn_mape_zero", "MAPE skipped because observed values are close to 0.")), ev_fns)
         }
-        h_num <- as.numeric(pm_res$horizon, units = opts$cross_validation_unit)
-        ev_rows <- lapply(seq_len(nrow(pm_res)), function(i) {
-          r <- list(horizon = as.double(h_num[i]))
-          if (isTRUE(opts$performance_metrics_mse)) {
-            r$mse <- if ("mse" %in% names(pm_res)) as.double(pm_res$mse[i]) else NULL
-          }
-          if (isTRUE(opts$performance_metrics_rmse)) {
-            r$rmse <- if ("rmse" %in% names(pm_res)) as.double(pm_res$rmse[i]) else NULL
-          }
-          if (isTRUE(opts$performance_metrics_mape)) {
-            r$mape <- if ("mape" %in% names(pm_res)) as.double(pm_res$mape[i]) else NULL
-          }
-          r
-        })
+        ev_df <- data.frame(horizon = as.double(as.numeric(pm_res$horizon, units = opts$cross_validation_unit)))
+        for (mk in req_metrics) {
+          ev_df[[mk]] <- if (mk %in% names(pm_res)) as.double(pm_res[[mk]]) else rep(NA_real_, nrow(pm_res))
+        }
+        ev_rows <- jaspNg::jasp_df_to_rows(ev_df)
       }
     }
 
@@ -1195,41 +987,41 @@ Prophet <- jaspNg::jasp_analysis(
         title = "Forecast Plots"
       )
     } else {
-      h_mask  <- prepared$hist_mask
-      pred_t  <- .prophet_ds_to_display(pred_df$ds, time_info)
-      cp_t    <- if (has_real_cps) .prophet_ds_to_display(mod$changepoints, time_info) else numeric(0)
+      h_mask <- prepared$hist_mask
+      pred_t <- .prophet_ds_to_display(pred_df$ds, time_info)
+      cp_t   <- if (has_real_cps) .prophet_ds_to_display(mod$changepoints, time_info) else numeric(0)
 
       if (isTRUE(opts$forecast_plot_overall)) {
         tryCatch({
           ov_range <- .prophet_parse_optional_range(
-            opts$forecast_plot_overall_range,
-            opts$forecast_plot_overall_start,
-            opts$forecast_plot_overall_end,
-            time_info
+            opts$forecast_plot_overall_range, opts$forecast_plot_overall_start,
+            opts$forecast_plot_overall_end, time_info
           )
-          ov_chart <- .prophet_plot_forecast(
-            pred_t            = pred_t,
-            y_pred            = pred_df$yhat,
-            y_lower           = pred_df$yhat_lower,
-            y_upper           = pred_df$yhat_upper,
-            hist_t            = time_info$t_display[h_mask],
-            hist_y            = prepared$y_all[h_mask],
-            hist_row_ids      = prepared$row_ids[h_mask],
-            changepoints_t    = cp_t,
-            is_date           = time_info$is_date,
-            time_meta         = time_info$time_meta,
-            time_label        = time_label,
-            dep_label         = dep_label,
-            plot_kind         = "yhat",
-            show_data_points  = isTRUE(opts$forecast_plot_overall_data_points),
-            show_changepoints = isTRUE(opts$forecast_plot_overall_changepoints),
-            cap               = if ("cap" %in% names(pred_df)) pred_df$cap else NULL,
-            floor             = if ("floor" %in% names(pred_df)) pred_df$floor else NULL,
-            show_cap          = identical(opts$growth, "logistic") && isTRUE(opts$forecast_plot_overall_carrying_capacity),
-            show_floor        = identical(opts$growth, "logistic") && isTRUE(opts$forecast_plot_overall_saturating_minimum),
-            x_range           = ov_range
+          fc_rep$plot(
+            "forecast_plot_overall", "Overall",
+            .prophet_plot_forecast(
+              pred_t            = pred_t,
+              y_pred            = pred_df$yhat,
+              y_lower           = pred_df$yhat_lower,
+              y_upper           = pred_df$yhat_upper,
+              hist_t            = time_info$t_display[h_mask],
+              hist_y            = prepared$y_all[h_mask],
+              hist_row_ids      = prepared$row_ids[h_mask],
+              changepoints_t    = cp_t,
+              is_date           = time_info$is_date,
+              time_meta         = time_info$time_meta,
+              time_label        = time_label,
+              dep_label         = dep_label,
+              plot_kind         = "yhat",
+              show_data_points  = isTRUE(opts$forecast_plot_overall_data_points),
+              show_changepoints = isTRUE(opts$forecast_plot_overall_changepoints),
+              cap               = if ("cap" %in% names(pred_df)) pred_df$cap else NULL,
+              floor             = if ("floor" %in% names(pred_df)) pred_df$floor else NULL,
+              show_cap          = identical(opts$growth, "logistic") && isTRUE(opts$forecast_plot_overall_carrying_capacity),
+              show_floor        = identical(opts$growth, "logistic") && isTRUE(opts$forecast_plot_overall_saturating_minimum),
+              x_range           = ov_range
+            )
           )
-          fc_rep$plot("forecast_plot_overall", "Overall", ov_chart)
         }, error = function(e) {
           fc_rep$callout("forecast_overall_err", conditionMessage(e), level = "error", title = "Overall")
         })
@@ -1238,30 +1030,30 @@ Prophet <- jaspNg::jasp_analysis(
       if (isTRUE(opts$forecast_plot_trend)) {
         tryCatch({
           tr_range <- .prophet_parse_optional_range(
-            opts$forecast_plot_trend_range,
-            opts$forecast_plot_trend_start,
-            opts$forecast_plot_trend_end,
-            time_info
+            opts$forecast_plot_trend_range, opts$forecast_plot_trend_start,
+            opts$forecast_plot_trend_end, time_info
           )
-          tr_chart <- .prophet_plot_forecast(
-            pred_t            = pred_t,
-            y_pred            = pred_df$trend,
-            y_lower           = pred_df$trend_lower,
-            y_upper           = pred_df$trend_upper,
-            hist_t            = time_info$t_display[h_mask],
-            hist_y            = prepared$y_all[h_mask],
-            hist_row_ids      = NULL,
-            changepoints_t    = cp_t,
-            is_date           = time_info$is_date,
-            time_meta         = time_info$time_meta,
-            time_label        = time_label,
-            dep_label         = dep_label,
-            plot_kind         = "trend",
-            show_data_points  = FALSE,
-            show_changepoints = isTRUE(opts$forecast_plot_trend_changepoints),
-            x_range           = tr_range
+          fc_rep$plot(
+            "forecast_plot_trend", "Trend",
+            .prophet_plot_forecast(
+              pred_t            = pred_t,
+              y_pred            = pred_df$trend,
+              y_lower           = pred_df$trend_lower,
+              y_upper           = pred_df$trend_upper,
+              hist_t            = time_info$t_display[h_mask],
+              hist_y            = prepared$y_all[h_mask],
+              hist_row_ids      = NULL,
+              changepoints_t    = cp_t,
+              is_date           = time_info$is_date,
+              time_meta         = time_info$time_meta,
+              time_label        = time_label,
+              dep_label         = dep_label,
+              plot_kind         = "trend",
+              show_data_points  = FALSE,
+              show_changepoints = isTRUE(opts$forecast_plot_trend_changepoints),
+              x_range           = tr_range
+            )
           )
-          fc_rep$plot("forecast_plot_trend", "Trend", tr_chart)
         }, error = function(e) {
           fc_rep$callout("forecast_trend_err", conditionMessage(e), level = "error", title = "Trend")
         })
@@ -1274,11 +1066,7 @@ Prophet <- jaspNg::jasp_analysis(
   req_seas_plots <- unique(as.character(opts$seasonality_plots %||% character(0)))
   req_seas_plots <- req_seas_plots[nzchar(req_seas_plots)]
   if (length(req_seas_plots) > 0L && length(mod$seasonalities) > 0L) {
-    seas_lookup <- list()
-    for (s_cfg in seas_specs) {
-      seas_lookup[[s_cfg$name]] <- s_cfg
-    }
-    # Also support built-in yearly/weekly/daily seasonalities if active in model
+    seas_lookup <- stats::setNames(seas_specs, vapply(seas_specs, `[[`, character(1L), "name"))
     builtin_meta <- list(
       yearly = list(name = "yearly", period_raw = 365.25, unit = "days"),
       weekly = list(name = "weekly", period_raw = 7.0,    unit = "days"),
@@ -1286,9 +1074,7 @@ Prophet <- jaspNg::jasp_analysis(
     )
     for (bnm in names(builtin_meta)) {
       if ((bnm %in% names(mod$seasonalities)) && is.null(seas_lookup[[bnm]])) {
-        bm <- builtin_meta[[bnm]]
-        bm$mode <- mod$seasonalities[[bnm]]$mode %||% "additive"
-        seas_lookup[[bnm]] <- bm
+        seas_lookup[[bnm]] <- c(builtin_meta[[bnm]], list(mode = mod$seasonalities[[bnm]]$mode %||% "additive"))
       }
     }
 
@@ -1296,8 +1082,7 @@ Prophet <- jaspNg::jasp_analysis(
     if (length(matched) > 0L) {
       seas_rep <- jaspNg::jasp_report()
       for (si in seq_along(matched)) {
-        snm <- matched[si]
-        scfg <- seas_lookup[[snm]]
+        scfg <- seas_lookup[[matched[si]]]
         s_pred <- .prophet_seasonality_step(
           fit_bundle     = fit_bundle,
           seas_name      = scfg$name,
@@ -1307,20 +1092,19 @@ Prophet <- jaspNg::jasp_analysis(
           set_seed       = isTRUE(opts$set_seed),
           seed           = as.integer(opts$seed)
         )
-        s_chart <- .prophet_plot_seasonality(
-          ds_epochs  = s_pred$ds_epochs,
-          values     = s_pred$values,
-          lower      = s_pred$lower,
-          upper      = s_pred$upper,
-          dep_label  = dep_label,
-          period_raw = scfg$period_raw,
-          unit       = scfg$unit,
-          mode       = scfg$mode
-        )
         seas_rep$plot(
-          jaspNg::jasp_slug_id(paste0("seasonality_", si, "_", scfg$name)),
+          jaspNg::jasp_safe_slug_id("seasonality", scfg$name, idx = si),
           scfg$name,
-          s_chart
+          .prophet_plot_seasonality(
+            ds_epochs  = s_pred$ds_epochs,
+            values     = s_pred$values,
+            lower      = s_pred$lower,
+            upper      = s_pred$upper,
+            dep_label  = dep_label,
+            period_raw = scfg$period_raw,
+            unit       = scfg$unit,
+            mode       = scfg$mode
+          )
         )
       }
       report$section("seasonality_plots", "Seasonality Plots", seas_rep$to_document()$nodes)
@@ -1333,33 +1117,29 @@ Prophet <- jaspNg::jasp_analysis(
     reg_by_orig <- stats::setNames(reg_specs, vapply(reg_specs, `[[`, character(1L), "orig"))
     cov_rep <- jaspNg::jasp_report()
     n_added <- 0L
-    for (ci in seq_along(cov_plot_items)) {
-      item <- cov_plot_items[[ci]]
-      c_var <- as.character(item$variable %||% "")[1L]
+    for (item in cov_plot_items) {
+      c_var <- jaspNg::jasp_cell_str(item$variable, default = "")
       if (!nzchar(c_var) || is.null(reg_by_orig[[c_var]])) next
-      reg <- reg_by_orig[[c_var]]
-      c_lbl <- unname(cov_labels[[c_var]])
-      c_chart <- .prophet_plot_covariate(
-        t_display  = time_info$t_display,
-        values     = prepared$cov_arrays[[reg$safe]],
-        row_ids    = prepared$row_ids,
-        is_date    = time_info$is_date,
-        time_meta  = time_info$time_meta,
-        time_label = time_label,
-        cov_label  = c_lbl,
-        plot_type  = item$covariate_plots_type %||% "both",
-        mode       = reg$mode
-      )
+      reg     <- reg_by_orig[[c_var]]
+      c_lbl   <- unname(cov_labels[[c_var]])
       n_added <- n_added + 1L
       cov_rep$plot(
-        jaspNg::jasp_slug_id(paste0("covariate_", n_added, "_", c_var)),
+        jaspNg::jasp_safe_slug_id("covariate", c_var, idx = n_added),
         c_lbl,
-        c_chart
+        .prophet_plot_covariate(
+          t_display  = time_info$t_display,
+          values     = prepared$cov_arrays[[reg$safe]],
+          row_ids    = prepared$row_ids,
+          is_date    = time_info$is_date,
+          time_meta  = time_info$time_meta,
+          time_label = time_label,
+          cov_label  = c_lbl,
+          plot_type  = item$covariate_plots_type %||% "both",
+          mode       = reg$mode
+        )
       )
     }
-    if (n_added > 0L) {
-      report$section("covariate_plots", "Covariate Plots", cov_rep$to_document()$nodes)
-    }
+    if (n_added > 0L) report$section("covariate_plots", "Covariate Plots", cov_rep$to_document()$nodes)
   }
 
   # ── 9. Performance Plots (MSE, RMSE, MAPE vs Horizon) ───────────────────────
@@ -1367,50 +1147,36 @@ Prophet <- jaspNg::jasp_analysis(
       (isTRUE(opts$mse_plot) || isTRUE(opts$rmse_plot) || isTRUE(opts$mape_plot))) {
     perf_rep <- jaspNg::jasp_report()
     if (!is.null(cv_err) || is.null(cv_df)) {
-      perf_rep$callout(
-        "performance_plots_err",
-        cv_err %||% "Cross-validation did not produce results.",
-        level = "error",
-        title = "Performance Plots"
-      )
+      perf_rep$callout("performance_plots_err", cv_err %||% "Cross-validation did not produce results.",
+                       level = "error", title = "Performance Plots")
     } else {
       plot_metrics <- list(
         list(flag = isTRUE(opts$mse_plot),  key = "mse",  label = "MSE",  id = "performance_plot_mse",  pct = FALSE),
         list(flag = isTRUE(opts$rmse_plot), key = "rmse", label = "RMSE", id = "performance_plot_rmse", pct = FALSE),
         list(flag = isTRUE(opts$mape_plot), key = "mape", label = "MAPE", id = "performance_plot_mape", pct = TRUE)
       )
-      for (pm_spec in plot_metrics) {
-        if (!pm_spec$flag) next
-        pts_df <- tryCatch(
-          .prophet_capture_warnings(
-            prophet::performance_metrics(cv_df, metrics = pm_spec$key, rolling_window = -1)
-          )$value,
-          error = function(e) NULL
-        )
-        avg_df <- tryCatch(
-          .prophet_capture_warnings(
-            prophet::performance_metrics(cv_df, metrics = pm_spec$key, rolling_window = 0)
-          )$value,
-          error = function(e) NULL
-        )
+      for (pm_spec in Filter(function(p) p$flag, plot_metrics)) {
+        pts_df <- tryCatch(.prophet_perf_metrics(cv_df, pm_spec$key, rolling_window = -1), error = function(e) NULL)
+        avg_df <- tryCatch(.prophet_perf_metrics(cv_df, pm_spec$key, rolling_window = 0),  error = function(e) NULL)
         if (is.null(pts_df) || is.null(avg_df) || !(pm_spec$key %in% names(pts_df)) || !(pm_spec$key %in% names(avg_df))) {
           perf_rep$callout(
             paste0(pm_spec$id, "_skip"),
             sprintf("%s plot skipped because observed values are close to 0 or insufficient cutoffs.", pm_spec$label),
-            level = "warning",
-            title = pm_spec$label
+            level = "warning", title = pm_spec$label
           )
         } else {
-          p_chart <- .prophet_plot_performance(
-            sample_horizon = as.numeric(pts_df$horizon, units = opts$cross_validation_unit),
-            sample_values  = pts_df[[pm_spec$key]],
-            mean_horizon   = as.numeric(avg_df$horizon, units = opts$cross_validation_unit),
-            mean_values    = avg_df[[pm_spec$key]],
-            metric_label   = pm_spec$label,
-            unit_label     = opts$cross_validation_unit,
-            is_percentage  = pm_spec$pct
+          perf_rep$plot(
+            pm_spec$id, pm_spec$label,
+            .prophet_plot_performance(
+              sample_horizon = as.numeric(pts_df$horizon, units = opts$cross_validation_unit),
+              sample_values  = pts_df[[pm_spec$key]],
+              mean_horizon   = as.numeric(avg_df$horizon, units = opts$cross_validation_unit),
+              mean_values    = avg_df[[pm_spec$key]],
+              metric_label   = pm_spec$label,
+              unit_label     = opts$cross_validation_unit,
+              is_percentage  = pm_spec$pct
+            )
           )
-          perf_rep$plot(pm_spec$id, pm_spec$label, p_chart)
         }
       }
     }
@@ -1424,23 +1190,17 @@ Prophet <- jaspNg::jasp_analysis(
 
     if (isTRUE(opts$changepoint_plot)) {
       if (!has_real_cps) {
-        par_rep$callout(
-          "changepoint_plot_empty",
-          "No changepoints were estimated for this model.",
-          level = "info",
-          title = "Changepoint Plot"
-        )
+        par_rep$callout("changepoint_plot_empty", "No changepoints were estimated for this model.",
+                        level = "info", title = "Changepoint Plot")
       } else {
         cp_t <- .prophet_ds_to_display(mod$changepoints, time_info)
         deltas_plot <- if (!is_mcmc) {
           as.double(mod$params$delta[1L, seq_along(cp_t)])
         } else {
-          d_rows <- mon_df[startsWith(rownames(mon_df), "delta"), , drop = FALSE]
-          as.double(d_rows$mean[seq_along(cp_t)])
+          as.double(mon_df[startsWith(rownames(mon_df), "delta"), "mean"][seq_along(cp_t)])
         }
         par_rep$plot(
-          "changepoint_plot",
-          "Changepoint Plot",
+          "changepoint_plot", "Changepoint Plot",
           .prophet_plot_changepoints(
             changepoints_t = cp_t,
             deltas         = deltas_plot,
@@ -1455,18 +1215,16 @@ Prophet <- jaspNg::jasp_analysis(
     if (isTRUE(show_post) && !is.null(mon_df)) {
       post_rep <- jaspNg::jasp_report()
       core_specs <- list(
-        list(id = "posterior_k",         title = "Growth rate",       label = "Growth rate (k)",   par = "k"),
-        list(id = "posterior_m",         title = "Offset",            label = "Offset (m)",        par = "m"),
-        list(id = "posterior_sigma_obs", title = "Residual SD",       label = "Residual SD (\u03C3)", par = "sigma_obs")
+        list(id = "posterior_k",         title = "Growth rate", label = "Growth rate (k)",   par = "k"),
+        list(id = "posterior_m",         title = "Offset",      label = "Offset (m)",        par = "m"),
+        list(id = "posterior_sigma_obs", title = "Residual SD", label = "Residual SD (\u03C3)", par = "sigma_obs")
       )
       for (cs in core_specs) {
-        draws_1d <- as.double(mod$params[[cs$par]])
         rm <- mon_df[cs$par, , drop = FALSE]
         post_rep$plot(
-          cs$id,
-          cs$title,
+          cs$id, cs$title,
           .prophet_plot_posterior(
-            draws       = draws_1d,
+            draws       = as.double(mod$params[[cs$par]]),
             param_label = cs$label,
             ci_lower    = as.double(rm$lower),
             ci_upper    = as.double(rm$upper),

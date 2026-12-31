@@ -1,6 +1,5 @@
 export(MODULE)
 export(Prophet)
-import(grDevices)
 import(jaspGraphsNg)
 import(jaspNg)
 import(jaspStatsNg)

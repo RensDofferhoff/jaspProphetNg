@@ -8,41 +8,35 @@
   "*The American Statistician, 72*(1), 37-45."
 )
 
-.PROPHET_UNIT_DAYS <- c(
-  secs  = 1.0 / 86400.0,
-  mins  = 1.0 / 1440.0,
-  hours = 1.0 / 24.0,
-  days  = 1.0,
-  weeks = 7.0,
-  years = 365.0
-)
-
-# ── Scoped Execution Guards ───────────────────────────────────────────────────
-
-.prophet_with_single_core <- function(expr) {
-  old_cores <- getOption("mc.cores")
-  options(mc.cores = 1L)
-  on.exit(options(mc.cores = old_cores), add = TRUE)
-  force(expr)
-}
-
-.prophet_with_null_pdf <- function(expr) {
-  grDevices::pdf(NULL)
-  on.exit(try(grDevices::dev.off(), silent = TRUE), add = TRUE)
-  force(expr)
-}
+# ── Scoped Execution Guards (via jaspNg::jasp_with_sandbox_guards) ───────────
 
 .prophet_capture_warnings <- function(expr) {
   warns <- character(0)
-  val <- suppressMessages(withCallingHandlers(
+  val <- withCallingHandlers(
     force(expr),
     warning = function(w) {
       msg <- trimws(conditionMessage(w))
       if (nzchar(msg)) warns <<- c(warns, msg)
       invokeRestart("muffleWarning")
     }
-  ))
+  )
   list(value = val, warnings = unique(warns))
+}
+
+.prophet_run_guarded <- function(expr,
+                                 single_core = TRUE,
+                                 capture_warnings = FALSE,
+                                 set_seed = FALSE,
+                                 seed = 1L) {
+  jaspNg::jasp_with_sandbox_guards(
+    jaspNg::jasp_with_optional_seed(set_seed, seed, {
+      if (isTRUE(capture_warnings)) .prophet_capture_warnings(expr) else force(expr)
+    }),
+    single_core       = isTRUE(single_core),
+    null_device       = TRUE,
+    quiet             = TRUE,
+    suppress_warnings = !isTRUE(capture_warnings)
+  )
 }
 
 # ── Declarative QML Options Schemas (1:1 Parity with Prophet.qml) ─────────────
@@ -174,7 +168,7 @@ ProphetOptions <- jaspNg::jasp_options(
 
 # ── Coercion, Time-Axis Parsing & Validation Helpers ──────────────────────────
 
-.prophet_vec_to_numeric <- function(vec, meta = NULL, allow_ordinal_labels = FALSE) {
+.prophet_coerce_num <- function(vec, label, meta = NULL, allow_na = FALSE, option = NULL) {
   if (inherits(vec, "difftime")) {
     secs <- as.numeric(vec, units = "secs")
     du <- if (is.list(meta) && !is.null(meta$duration_unit)) {
@@ -182,36 +176,25 @@ ProphetOptions <- jaspNg::jasp_options(
     } else {
       "s"
     }
-    return(switch(du,
-      ms  = secs * 1000.0,
-      min = secs / 60.0,
-      h   = secs / 3600.0,
-      d   = secs / 86400.0,
-      secs
-    ))
+    vec <- switch(du, ms = secs * 1000.0, min = secs / 60.0, h = secs / 3600.0, d = secs / 86400.0, secs)
+  } else if (inherits(vec, "hms")) {
+    vec <- as.numeric(vec)
   }
-  if (inherits(vec, "hms")) return(as.numeric(vec))
-
-  num <- jaspNg::jasp_to_numeric(vec)
-  if (isTRUE(allow_ordinal_labels) && (is.factor(vec) || is.character(vec))) {
-    non_na_raw <- !is.na(vec) & nzchar(trimws(as.character(vec)))
-    if (any(non_na_raw) && all(is.na(num[non_na_raw]))) {
-      lvls <- jaspNg::jasp_factor_levels(vec)
-      if (length(lvls) > 0L) {
-        return(as.double(match(as.character(vec), lvls)))
-      }
-    }
-  }
-  as.double(num)
+  jaspNg::jasp_coerce_numeric(
+    vec,
+    label                = label,
+    allow_ordinal_labels = TRUE,
+    allow_na             = allow_na,
+    allow_inf            = FALSE,
+    option               = option
+  )
 }
 
 #' Parse a Time column (`Date`, `POSIXt`, ISO/DMY/MDY strings, factors, numeric/integer,
 #' or ordered factors when `allow_ordinal_labels = TRUE`) into aligned Prophet GMT POSIXct
 #' timestamps plus lossless display metadata.
 .prophet_parse_time <- function(vec, time_meta = NULL, allow_ordinal_labels = TRUE) {
-  if (inherits(vec, "integer64")) {
-    vec <- jaspNg::jasp_to_numeric(vec)
-  }
+  if (inherits(vec, "integer64")) vec <- jaspNg::jasp_to_numeric(vec)
   parsed <- jaspNg::jasp_parse_time_axis(vec, strict_date = FALSE)
 
   if (isTRUE(allow_ordinal_labels) &&
@@ -222,22 +205,14 @@ ProphetOptions <- jaspNg::jasp_options(
     lvls <- jaspNg::jasp_factor_levels(vec)
     ranks <- as.double(match(as.character(vec), lvls))
     if (length(ranks) > 0L && all(is.finite(ranks))) {
-      parsed <- list(
-        t                = ranks,
-        is_date          = FALSE,
-        status           = "numeric",
-        affected_rows    = integer(0),
-        reason           = NULL,
-        date_conventions = character(0)
-      )
+      parsed <- list(t = ranks, is_date = FALSE, status = "numeric")
     }
   }
 
   if (identical(parsed$status, "date")) {
     epochs <- as.double(parsed$t)
-    ds_posix <- as.POSIXct(epochs, origin = "1970-01-01", tz = "GMT")
     return(list(
-      ds_posix           = ds_posix,
+      ds_posix           = as.POSIXct(epochs, origin = "1970-01-01", tz = "GMT"),
       epochs             = epochs,
       t_display          = epochs,
       is_date            = TRUE,
@@ -256,9 +231,8 @@ ProphetOptions <- jaspNg::jasp_options(
     scale_sec <- if (span <= 365000.0) 86400.0 else (86400.0 * 365000.0 / span)
     ds_origin_sec <- as.numeric(as.POSIXct("2000-01-01 00:00:00", tz = "GMT"))
     epochs <- ds_origin_sec + (t_num - t_origin) * scale_sec
-    ds_posix <- as.POSIXct(epochs, origin = "1970-01-01", tz = "GMT")
     return(list(
-      ds_posix           = ds_posix,
+      ds_posix           = as.POSIXct(epochs, origin = "1970-01-01", tz = "GMT"),
       epochs             = epochs,
       t_display          = t_num,
       is_date            = FALSE,
@@ -293,7 +267,7 @@ ProphetOptions <- jaspNg::jasp_options(
 }
 
 .prophet_parse_single_bound <- function(text, time_info, label, option = NULL) {
-  s <- trimws(as.character(text %||% "")[1L])
+  s <- jaspNg::jasp_cell_str(text, default = "")
   if (!nzchar(s)) return(NULL)
 
   if (isTRUE(time_info$is_date)) {
@@ -316,6 +290,21 @@ ProphetOptions <- jaspNg::jasp_options(
   }
   ep <- time_info$ds_origin_sec + (v - time_info$t_origin) * time_info$scale_sec_per_unit
   list(epoch = as.double(ep), display = as.double(v))
+}
+
+.prophet_parse_nonperiodical_bounds <- function(start_str, end_str, time_info, require_both = TRUE) {
+  s_txt <- jaspNg::jasp_cell_str(start_str, default = "")
+  e_txt <- jaspNg::jasp_cell_str(end_str, default = "")
+  if (!isTRUE(require_both) && (!nzchar(s_txt) || !nzchar(e_txt))) return(NULL)
+  b_start <- .prophet_parse_single_bound(s_txt, time_info, "Start", option = "nonperiodicalPredictionStart")
+  b_end   <- .prophet_parse_single_bound(e_txt, time_info, "End", option = "nonperiodicalPredictionEnd")
+  if (is.null(b_start) || is.null(b_end)) {
+    jaspNg::jasp_validation_error("Please supply both 'Start' and 'End' for nonperiodical prediction.")
+  }
+  if (b_end$epoch < b_start$epoch) {
+    jaspNg::jasp_validation_error("'End' must be on or after 'Start'.", option = "nonperiodicalPredictionEnd")
+  }
+  list(start = b_start, end = b_end)
 }
 
 .prophet_parse_optional_range <- function(enabled, start_str, end_str, time_info) {
@@ -344,48 +333,18 @@ ProphetOptions <- jaspNg::jasp_options(
   num != 0
 }
 
-.prophet_is_valid_seasonality_name <- function(name) {
-  s <- as.character(name %||% "")[1L]
-  if (!nzchar(s)) return(TRUE)
-  identical(make.names(s, allow_ = TRUE), s)
-}
-
 .prophet_validate_logistic_bounds <- function(opts, prepared) {
   if (!identical(opts$growth, "logistic")) return(invisible(NULL))
-
-  cap_all   <- prepared$cap_all
-  floor_all <- prepared$floor_all
-  c_cap     <- as.double(opts$logistic_growth_carrying_capacity)
-  c_floor   <- as.double(opts$logistic_growth_saturating_min)
-
-  if (!is.null(cap_all) && !is.null(floor_all)) {
-    if (!all(cap_all > floor_all)) {
-      jaspNg::jasp_validation_error(
-        "'Carrying Capacity' must always be larger than 'Saturating Minimum'",
-        option = "carryingCapacity"
-      )
-    }
-  } else if (!is.null(cap_all)) {
-    if (!all(cap_all > c_floor)) {
-      jaspNg::jasp_validation_error(
-        "'Carrying Capacity' must always be larger than 'Constant saturating minimum'",
-        option = "carryingCapacity"
-      )
-    }
-  } else if (!is.null(floor_all)) {
-    if (!all(c_cap > floor_all)) {
-      jaspNg::jasp_validation_error(
-        "'Constant carrying capacity' must always be larger than 'Saturating Minimum'",
-        option = "logisticGrowthCarryingCapacity"
-      )
-    }
-  } else {
-    if (!(c_cap > c_floor)) {
-      jaspNg::jasp_validation_error(
-        "'Constant carrying capacity' must always be larger than 'Constant saturating minimum'",
-        option = "logisticGrowthCarryingCapacity"
-      )
-    }
+  eff_cap <- prepared$cap_all %||% as.double(opts$logistic_growth_carrying_capacity)
+  eff_fl  <- prepared$floor_all %||% as.double(opts$logistic_growth_saturating_min)
+  if (!all(eff_cap > eff_fl)) {
+    cap_lbl <- if (!is.null(prepared$cap_all)) "'Carrying Capacity'" else "'Constant carrying capacity'"
+    fl_lbl  <- if (!is.null(prepared$floor_all)) "'Saturating Minimum'" else "'Constant saturating minimum'"
+    opt_nm  <- if (!is.null(prepared$cap_all)) "carryingCapacity" else "logisticGrowthCarryingCapacity"
+    jaspNg::jasp_validation_error(
+      sprintf("%s must always be larger than %s", cap_lbl, fl_lbl),
+      option = opt_nm
+    )
   }
   invisible(NULL)
 }
@@ -408,6 +367,19 @@ ProphetOptions <- jaspNg::jasp_options(
   FALSE
 }
 
+.prophet_norm_mode <- function(mode) {
+  if (identical(tolower(as.character(mode %||% "additive")[1L]), "multiplicative")) {
+    "multiplicative"
+  } else {
+    "additive"
+  }
+}
+
+.prophet_norm_prior_sigma <- function(val, default = 10.0) {
+  ps <- as.double(val %||% default)
+  if (!is.finite(ps) || ps <= 0.0) default else ps
+}
+
 .prophet_build_seasonality_specs <- function(opts) {
   raw_list <- opts$seasonalities
   if (is.null(raw_list) || length(raw_list) == 0L) return(list())
@@ -417,7 +389,7 @@ ProphetOptions <- jaspNg::jasp_options(
   for (i in seq_along(raw_list)) {
     item <- raw_list[[i]]
     raw_name <- trimws(as.character(item$name %||% "")[1L])
-    if (!.prophet_is_valid_seasonality_name(raw_name)) {
+    if (nzchar(raw_name) && !identical(make.names(raw_name, allow_ = TRUE), raw_name)) {
       jaspNg::jasp_validation_error(
         paste0(
           "Seasonality names must only contain letters, number, dots, or underscores ",
@@ -438,35 +410,27 @@ ProphetOptions <- jaspNg::jasp_options(
       )
     }
     unit_s <- as.character(item$unit %||% "secs")[1L]
-    if (!(unit_s %in% names(.PROPHET_UNIT_DAYS))) unit_s <- "days"
-    period_days <- period_raw * unname(.PROPHET_UNIT_DAYS[[unit_s]])
+    if (!(unit_s %in% names(jaspNg::JASP_UNIT_TO_DAYS))) unit_s <- "days"
 
-    ps <- as.double(item$prior_sigma %||% 10.0)
-    if (!is.finite(ps) || ps <= 0.0) ps <- 10.0
     fo <- as.integer(item$fourier_order %||% 7L)
     if (is.na(fo) || fo < 1L) fo <- 1L
-    mode_s <- if (identical(tolower(as.character(item$mode %||% "additive")[1L]), "multiplicative")) {
-      "multiplicative"
-    } else {
-      "additive"
-    }
 
     specs[[length(specs) + 1L]] <- list(
       name          = nm,
       period_raw    = period_raw,
       unit          = unit_s,
-      period_days   = period_days,
+      period_days   = period_raw * unname(jaspNg::JASP_UNIT_TO_DAYS[[unit_s]]),
       fourier_order = fo,
-      prior_scale   = ps,
-      mode          = mode_s
+      prior_scale   = .prophet_norm_prior_sigma(item$prior_sigma),
+      mode          = .prophet_norm_mode(item$mode)
     )
   }
   specs
 }
 
 .prophet_build_regressor_specs <- function(opts, cov_alias) {
-  covs <- as.character(opts$covariates %||% character(0))
-  covs <- unique(covs[!is.na(covs) & nzchar(covs)])
+  covs <- unique(as.character(opts$covariates %||% character(0)))
+  covs <- covs[!is.na(covs) & nzchar(covs)]
   if (length(covs) == 0L) return(list())
 
   by_var <- list()
@@ -475,31 +439,14 @@ ProphetOptions <- jaspNg::jasp_options(
     if (nzchar(v)) by_var[[v]] <- item
   }
 
-  specs <- list()
-  for (cov in covs) {
-    safe_nm <- unname(cov_alias$to_safe[[cov]])
+  lapply(covs, function(cov) {
     item <- by_var[[cov]]
-    if (!is.null(item)) {
-      ps <- as.double(item$prior_sigma %||% 10.0)
-      if (!is.finite(ps) || ps <= 0.0) ps <- 10.0
-      std_flag <- isTRUE(item$standardize)
-      mode_s <- if (identical(tolower(as.character(item$mode %||% "additive")[1L]), "multiplicative")) {
-        "multiplicative"
-      } else {
-        "additive"
-      }
-    } else {
-      ps <- 10.0
-      std_flag <- TRUE
-      mode_s <- "additive"
-    }
-    specs[[length(specs) + 1L]] <- list(
+    list(
       orig        = cov,
-      safe        = safe_nm,
-      prior_scale = ps,
-      standardize = std_flag,
-      mode        = mode_s
+      safe        = unname(cov_alias$to_safe[[cov]]),
+      prior_scale = if (!is.null(item)) .prophet_norm_prior_sigma(item$prior_sigma) else 10.0,
+      standardize = if (!is.null(item)) isTRUE(item$standardize) else TRUE,
+      mode        = if (!is.null(item)) .prophet_norm_mode(item$mode) else "additive"
     )
-  }
-  specs
+  })
 }
