@@ -1,0 +1,12 @@
+{
+  "protocol_version": 2,
+  "runner": "r-ng",
+  "runtime": "r-ng",
+  "name": "jaspProphetNg",
+  "package": "jaspProphetNg",
+  "version": "0.1.0",
+  "minJaspVersion": "0.96.0",
+  "analyses": [
+    "Prophet"
+  ]
+}

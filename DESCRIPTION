@@ -1,0 +1,29 @@
+Package: jaspProphetNg
+Type: Package
+Title: NEO JASP Prophet Module (R NG SDK)
+Version: 0.1.0
+Authors@R: person("JASP", "Team", email = "info@jasp-stats.org", role = c("aut", "cre"))
+Description: Complete R Next-Generation port of Classic jaspProphet (time series
+    forecasting with Meta Prophet via prophet and rstan: linear, logistic, and
+    flat growth, automatic/manual changepoints, custom Fourier seasonalities,
+    extra regressors, MAP and MCMC estimation, simulated historical forecasts,
+    sandbox-safe live dataset export, content-addressed step caching, and
+    theme-free Vega-Lite v6 plots via jaspGraphsNg).
+License: GPL (>= 2)
+Encoding: UTF-8
+Imports:
+    jaspNg,
+    jaspGraphsNg,
+    jaspStatsNg,
+    prophet,
+    rstan,
+    stats,
+    grDevices
+Suggests:
+    testthat,
+    jsonlite
+Config/testthat/edition: 3
+Remotes:
+    RensDofferhoff/jaspNg,
+    RensDofferhoff/jaspGraphsNg,
+    RensDofferhoff/jaspStatsNg
