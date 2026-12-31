@@ -93,6 +93,94 @@
   )
 }
 
+# Derive the exact expanded design-matrix column names matching `fit$params$beta`
+# (1..K) and Stan `beta[1..K]`, in the exact column order constructed by
+# `prophet:::make_all_seasonality_features()`:
+#   1. Each seasonality in `names(fit$seasonalities)` -> `2 * fourier.order`
+#      Fourier columns (`<name>_delim_1 .. <name>_delim_<2*fo>`), covering both
+#      custom and auto-enabled built-in seasonalities.
+#   2. Any holiday indicator columns (`fit$train.holiday.names`, if present).
+#   3. Each extra regressor in `names(fit$extra_regressors)` -> 1 column (`<name>`).
+#   4. Fallback `"zeros"` when the model has no seasonalities, holidays, or regressors.
+# Verified against `fit$train.component.cols` (whose rows 1..K index `beta` columns)
+# and `ncol(fit$params$beta)`.
+.prophet_beta_names <- function(fit) {
+  tcc <- fit$train.component.cols
+  if (is.null(tcc) || nrow(tcc) == 0L) return(character(0))
+  n_rows <- nrow(tcc)
+
+  seas_cols <- character(0)
+  for (nm in names(fit$seasonalities)) {
+    fo <- as.integer(fit$seasonalities[[nm]]$fourier.order)
+    if (!is.na(fo) && fo > 0L) {
+      idx_start <- length(seas_cols) + 1L
+      idx_end   <- length(seas_cols) + 2L * fo
+      if (idx_end > n_rows || !(nm %in% colnames(tcc)) ||
+          !all(as.integer(tcc[seq.int(idx_start, idx_end), nm]) == 1L)) {
+        stop(
+          sprintf(
+            "Internal error: seasonality '%s' columns [%d:%d] disagree with train.component.cols.",
+            nm, idx_start, idx_end
+          ),
+          call. = FALSE
+        )
+      }
+      seas_cols <- c(seas_cols, paste(nm, seq_len(2L * fo), sep = "_delim_"))
+    }
+  }
+
+  reg_cols <- names(fit$extra_regressors) %||% character(0)
+
+  n_hol <- n_rows - length(seas_cols) - length(reg_cols)
+  hol_cols <- character(0)
+  if (n_hol > 0L && !is.null(fit$train.holiday.names) && length(fit$train.holiday.names) > 0L) {
+    hol_idx <- seq.int(length(seas_cols) + 1L, length(seas_cols) + n_hol)
+    hol_cols <- vapply(hol_idx, function(i) {
+      row_vals  <- as.integer(unlist(tcc[i, , drop = FALSE], use.names = FALSE))
+      row_comps <- colnames(tcc)[which(row_vals == 1L)]
+      matched   <- intersect(fit$train.holiday.names, row_comps)
+      if (length(matched) >= 1L) paste0(matched[1L], "_delim_", i) else paste0("holiday_delim_", i)
+    }, character(1L))
+  }
+
+  beta_names <- c(seas_cols, hol_cols, reg_cols)
+  if (length(beta_names) == 0L && n_rows == 1L && "zeros" %in% colnames(tcc)) {
+    beta_names <- "zeros"
+  }
+
+  if (length(beta_names) != n_rows) {
+    stop(
+      sprintf(
+        "Internal error: derived %d beta column name(s), expected %d from train.component.cols.",
+        length(beta_names), n_rows
+      ),
+      call. = FALSE
+    )
+  }
+  if (!is.null(fit$params$beta) && ncol(fit$params$beta) != n_rows) {
+    stop(
+      sprintf(
+        "Internal error: params$beta has %d column(s), expected %d from train.component.cols.",
+        ncol(fit$params$beta), n_rows
+      ),
+      call. = FALSE
+    )
+  }
+  for (rnm in reg_cols) {
+    j_col <- match(rnm, beta_names)
+    if (is.na(j_col) || !(rnm %in% colnames(tcc)) || !identical(as.integer(tcc[j_col, rnm]), 1L)) {
+      stop(
+        sprintf(
+          "Internal error: regressor '%s' beta index %s disagrees with train.component.cols.",
+          rnm, as.character(j_col)
+        ),
+        call. = FALSE
+      )
+    }
+  }
+  beta_names
+}
+
 .prophet_fit_step <- jaspNg::jasp_step(cache = "auto") %jasp% function(
     prepared,
     growth,
@@ -196,14 +284,16 @@
   fit$stan.fit <- NULL
   fit <- jaspNg::jasp_strip_model_env(fit)
 
+  beta_names <- .prophet_beta_names(fit)
+
   out <- list(
     model         = fit,
     estimation    = estimation,
     draws_array   = draws_array,
     n_divergent   = n_divergent,
     warnings      = fit_res$warnings,
-    feature_names = colnames(fit$train.component.cols),
-    beta_names    = setdiff(colnames(fit$train.component.cols), c("additive_terms", "multiplicative_terms"))
+    feature_names = beta_names,
+    beta_names    = beta_names
   )
 
   if (jaspNg::jasp_has_externalptr(out)) {

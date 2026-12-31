@@ -469,11 +469,20 @@ testthat::test_that("Layer 1C: Custom + built-in seasonalities and regressors ma
 
   cov_tbl <- res_cov$table("covariate_summary")
   testthat::expect_length(cov_tbl$rows, 2L)
-  b_names <- setdiff(colnames(ref_cov$train.component.cols), c("additive_terms", "multiplicative_terms"))
+  ref_sf_names <- colnames(prophet:::make_all_seasonality_features(ref_cov, ref_cov$history)$seasonal.features)
+  ref_rc <- prophet::regressor_coefficients(ref_cov)
+  c1_idx <- which(ref_cov$train.component.cols[["contcor1"]] == 1L)
+  c2_idx <- which(ref_cov$train.component.cols[["contcor2"]] == 1L)
+  testthat::expect_identical(c1_idx, match("contcor1", ref_sf_names))
+  testthat::expect_identical(c2_idx, match("contcor2", ref_sf_names))
+  testthat::expect_identical(c1_idx, 7L)
+  testthat::expect_identical(c2_idx, 8L)
   c1_row <- .row_by_field(cov_tbl, "covariate", "contcor1")
   c2_row <- .row_by_field(cov_tbl, "covariate", "contcor2")
-  testthat::expect_equal(c1_row$beta, as.double(ref_cov$params$beta[1L, match("contcor1", b_names)]), tolerance = 1e-10)
-  testthat::expect_equal(c2_row$beta, as.double(ref_cov$params$beta[1L, match("contcor2", b_names)]), tolerance = 1e-10)
+  testthat::expect_equal(c1_row$beta, as.double(ref_cov$params$beta[1L, c1_idx]), tolerance = 1e-10)
+  testthat::expect_equal(c2_row$beta, as.double(ref_cov$params$beta[1L, c2_idx]), tolerance = 1e-10)
+  testthat::expect_equal(c1_row$beta, as.double(ref_rc$coef[ref_rc$regressor == "contcor1"]), tolerance = 1e-10)
+  testthat::expect_equal(c2_row$beta, as.double(ref_rc$coef[ref_rc$regressor == "contcor2"]), tolerance = 1e-10)
 })
 
 testthat::test_that("Layer 1D: Nonperiodical prediction + skeleton not-ready tables work cleanly", {
