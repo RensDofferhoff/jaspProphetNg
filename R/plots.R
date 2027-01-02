@@ -304,7 +304,15 @@
   chart |> jaspGraphsNg::vl_properties(width = as.integer(width), height = as.integer(height))
 }
 
-# ── 3. Seasonality Plot (via jaspGraphsNg::jg_ribbon_line) ───────────────────
+.prophet_uniform_date_format <- function(span_seconds) {
+  span_days <- max(0.0, as.double(span_seconds)) / 86400.0
+  if (span_days <= 2.0)   return("%H:%M")
+  if (span_days <= 180.0) return("%b %d")
+  if (span_days <= 730.0) return("%b %Y")
+  "%Y"
+}
+
+# ── 3. Seasonality Plot (non-duplicated weekday ticks & full pretty y-range) ──
 
 .prophet_plot_seasonality <- function(ds_epochs, values, lower, upper,
                                       dep_label = "Dependent",
@@ -315,24 +323,62 @@
   ax_spec <- .prophet_seasonality_axis_spec(period_raw, unit)
   is_mult <- identical(mode, "multiplicative")
   y_title <- if (is_mult) paste0(dep_label, " (%)") else dep_label
+
+  ep_arr  <- as.double(ds_epochs)
+  val_arr <- as.double(values)
   lo_arr  <- as.double(lower)
   hi_arr  <- as.double(upper)
   has_rib <- all(is.finite(lo_arr)) && all(is.finite(hi_arr)) && any(hi_arr > lo_arr)
 
-  jaspGraphsNg::jg_ribbon_line(
-    t          = as.double(ds_epochs),
-    mean       = as.double(values),
-    lo         = if (has_rib) lo_arr else NULL,
-    hi         = if (has_rib) hi_arr else NULL,
-    is_date    = TRUE,
-    time_meta  = list(data_type = "date", date_format = ax_spec$format),
-    y_meta     = if (is_mult) list(semantic = "percent", decimals = 0L) else NULL,
-    x_label    = ax_spec$label,
-    y_label    = y_title,
-    line_label = y_title,
-    width      = as.integer(width),
-    height     = as.integer(height)
+  df_s <- data.frame(
+    step = seq_along(ep_arr),
+    t    = jaspNg::jasp_format_time_value(ep_arr, is_date = TRUE, format = "iso"),
+    mean = val_arr,
+    lo   = lo_arr,
+    hi   = hi_arr,
+    stringsAsFactors = FALSE
   )
+
+  x_axis <- if (identical(ax_spec$format, "%a") && length(ep_arr) > 0L) {
+    t0 <- min(ep_arr, na.rm = TRUE)
+    n_days <- max(1L, min(7L, as.integer(round(as.double(period_raw) * unname(jaspNg::JASP_UNIT_TO_DAYS[[unit]] %||% 1.0)))))
+    tick_ms <- as.numeric((t0 + seq.int(0L, length.out = n_days) * 86400.0) * 1000.0)
+    jaspGraphsNg::vl_axis(format = ax_spec$format, values = I(as.list(tick_ms)))
+  } else {
+    jaspGraphsNg::vl_axis(format = ax_spec$format)
+  }
+  x_enc <- jaspGraphsNg::vl_temporal("t", title = ax_spec$label, scale = jaspGraphsNg::vl_scale(type = "utc"), axis = x_axis)
+
+  y_vals <- c(val_arr, if (has_rib) c(lo_arr, hi_arr) else numeric(0))
+  y_vals <- y_vals[is.finite(y_vals)]
+  y_brks <- if (length(y_vals) > 0L) pretty(range(y_vals), n = 6L) else c(-1, 1)
+  y_sc   <- jaspGraphsNg::vl_scale(domain = range(y_brks), nice = FALSE)
+  y_ax   <- if (is_mult) jaspGraphsNg::vl_axis(format = ".0%", values = y_brks) else jaspGraphsNg::vl_axis(values = y_brks)
+  y_enc  <- jaspGraphsNg::vl_q("mean", title = y_title, scale = y_sc, axis = y_ax)
+
+  layers <- list()
+  if (has_rib) {
+    layers[[length(layers) + 1L]] <- jaspGraphsNg::vl_chart(df_s) |>
+      jaspGraphsNg::vl_mark_area(opacity = 0.28, color = .PROPHET_BLUE, clip = TRUE) |>
+      jaspGraphsNg::vl_encode(
+        x = x_enc,
+        y = jaspGraphsNg::vl_q("lo", title = y_title, scale = y_sc, axis = y_ax),
+        y2 = jaspGraphsNg::vl_field("hi"),
+        order = jaspGraphsNg::vl_q("step")
+      )
+  }
+  layers[[length(layers) + 1L]] <- jaspGraphsNg::vl_chart(df_s) |>
+    jaspGraphsNg::vl_mark_line(strokeWidth = 2.0, color = .PROPHET_BLUE, clip = TRUE) |>
+    jaspGraphsNg::vl_encode(
+      x = x_enc, y = y_enc, order = jaspGraphsNg::vl_q("step"),
+      tooltip = list(
+        jaspGraphsNg::vl_tooltip("t:T", title = ax_spec$label, format = ax_spec$format),
+        jaspGraphsNg::vl_tooltip("mean:Q", title = y_title, format = if (is_mult) ".1%" else ".4f")
+      )
+    )
+
+  jaspGraphsNg::vl_layer(layers) |>
+    jaspGraphsNg::vl_properties(width = as.integer(width), height = as.integer(height))
 }
 
 # ── 4. Covariate Plot (via jaspGraphsNg::jg_time_series) ─────────────────────
@@ -401,7 +447,12 @@
     NULL
   }
 
-  jaspGraphsNg::jg_curve_with_bands(
+  all_y <- c(s_v[ok_s], m_v[ok_m])
+  y_lo_raw <- if (length(all_y) > 0L) min(0.0, min(all_y)) else 0.0
+  y_hi_raw <- if (length(all_y) > 0L) max(all_y) * 1.04 else 1.0
+  y_brks <- pretty(c(y_lo_raw, y_hi_raw), n = 6L)
+
+  spec <- jaspGraphsNg::jg_curve_with_bands(
     df          = df_mean,
     x           = "horizon",
     y           = "val",
@@ -411,10 +462,21 @@
     y_label     = if (isTRUE(is_percentage)) paste0(metric_label, " (%)") else metric_label,
     group_label = "Series",
     group_order = c("Mean", "Cutoff error"),
+    x_scale     = jaspGraphsNg::vl_scale(zero = FALSE, padding = 12),
+    y_scale     = jaspGraphsNg::vl_scale(domain = range(y_brks), nice = FALSE),
     width       = as.integer(width),
     height      = as.integer(height),
     show_legend = TRUE
   )
+  if (!is.null(spec$layer)) {
+    y_ax <- jaspGraphsNg::vl_axis(values = y_brks)
+    for (i in seq_along(spec$layer)) {
+      if (!is.null(spec$layer[[i]]$encoding$y)) {
+        spec$layer[[i]]$encoding$y$axis <- y_ax
+      }
+    }
+  }
+  spec
 }
 
 # ── 6. Changepoint Plot ───────────────────────────────────────────────────────
@@ -436,22 +498,47 @@
     zero  = rep(0.0, length(d_v)),
     stringsAsFactors = FALSE
   )
-  x_pair  <- jaspGraphsNg::jg_time_axis_encoding("ds", time_label, is_date = is_date, time_meta = time_meta, zero = FALSE)
+
+  if (isTRUE(is_date)) {
+    span_s <- if (length(cp_t) >= 2L) (max(cp_t) - min(cp_t)) else 86400.0
+    date_fmt <- .prophet_uniform_date_format(span_s)
+    x_enc <- jaspGraphsNg::vl_temporal(
+      "ds", title = time_label,
+      scale = jaspGraphsNg::vl_scale(type = "utc", padding = 16),
+      axis  = jaspGraphsNg::vl_axis(format = date_fmt, tickCount = 6L)
+    )
+    x_tt <- jaspGraphsNg::vl_tooltip("ds:T", title = time_label, format = date_fmt)
+  } else {
+    x_pair <- jaspGraphsNg::jg_time_axis_encoding("ds", time_label, is_date = FALSE, time_meta = time_meta, zero = FALSE)
+    x_enc <- x_pair$x
+    x_enc$scale <- jaspGraphsNg::vl_scale(zero = FALSE, padding = 16)
+    x_tt <- x_pair$tooltip
+  }
+
   y_title <- "Change in growth rate (\u03B4)"
+  y_lo_raw <- min(0.0, min(d_v))
+  y_hi_raw <- max(0.0, max(d_v))
+  y_span   <- max(y_hi_raw - y_lo_raw, 1e-6)
+  y_brks   <- pretty(c(
+    y_lo_raw - if (y_lo_raw < 0.0) 0.04 * y_span else 0.0,
+    y_hi_raw + if (y_hi_raw > 0.0) 0.04 * y_span else 0.0
+  ), n = 6L)
+  y_sc <- jaspGraphsNg::vl_scale(domain = range(y_brks), nice = FALSE)
+  y_ax <- jaspGraphsNg::vl_axis(values = y_brks)
 
   jaspGraphsNg::vl_layer(
     jaspGraphsNg::vl_chart(data.frame(z = 0.0)) |>
       jaspGraphsNg::vl_mark_rule(strokeDash = c(4, 4), opacity = 0.6, clip = TRUE) |>
-      jaspGraphsNg::vl_encode(y = jaspGraphsNg::vl_q("z", title = y_title)),
+      jaspGraphsNg::vl_encode(y = jaspGraphsNg::vl_q("z", title = y_title, scale = y_sc, axis = y_ax)),
     jaspGraphsNg::vl_chart(df_cp) |>
       jaspGraphsNg::vl_mark_rule(strokeWidth = 1.5, color = .PROPHET_BLUE, opacity = 0.75, clip = TRUE) |>
-      jaspGraphsNg::vl_encode(x = x_pair$x, y = jaspGraphsNg::vl_q("zero", title = y_title), y2 = jaspGraphsNg::vl_field("delta")),
+      jaspGraphsNg::vl_encode(x = x_enc, y = jaspGraphsNg::vl_q("zero", title = y_title, scale = y_sc, axis = y_ax), y2 = jaspGraphsNg::vl_field("delta")),
     jaspGraphsNg::vl_chart(df_cp) |>
       jaspGraphsNg::vl_mark_circle(size = 55, color = .PROPHET_BLUE, clip = TRUE) |>
       jaspGraphsNg::vl_encode(
-        x       = x_pair$x,
-        y       = jaspGraphsNg::vl_q("delta", title = y_title),
-        tooltip = list(x_pair$tooltip, jaspGraphsNg::vl_tooltip("delta:Q", title = y_title, format = ".5g"))
+        x       = x_enc,
+        y       = jaspGraphsNg::vl_q("delta", title = y_title, scale = y_sc, axis = y_ax),
+        tooltip = list(x_tt, jaspGraphsNg::vl_tooltip("delta:Q", title = y_title, format = ".5g"))
       )
   ) |>
     jaspGraphsNg::vl_properties(width = as.integer(width), height = as.integer(height))

@@ -1066,3 +1066,69 @@ testthat::test_that("Layer 3: D11 _end tokens + QML envelopes + strict Node vega
   # Zero Rplots.pdf leak check
   testthat::expect_false(file.exists("Rplots.pdf"))
 })
+
+testthat::test_that("P1 visual-parity regression: unique weekday ticks, padded RMSE ceiling, uniform changepoint dates", {
+  raw <- utils::read.csv(.fixture_path("prophetTest.csv"), stringsAsFactors = FALSE)
+  res <- jaspNg::jasp_test_run(
+    jaspProphetNg::Prophet,
+    data = raw,
+    options = list(
+      dependent = "contNormal",
+      time = "dateDay",
+      growth = "linear",
+      estimation = "map",
+      maxChangepoints = 6L,
+      predictionIntervalSamples = 40L,
+      periodicalPredictionNumber = 7L,
+      periodicalPredictionUnit = "days",
+      seasonalities = list(
+        list(name = "Weekly", period = 7, unit = "days", priorSigma = 10, fourierOrder = 3L, mode = "additive")
+      ),
+      seasonalityPlots = c("Weekly"),
+      crossValidation = TRUE,
+      crossValidationUnit = "days",
+      crossValidationHorizon = 7L,
+      crossValidationPeriod = 5L,
+      crossValidationInitial = 30L,
+      rmsePlot = TRUE,
+      changepointPlot = TRUE,
+      setSeed = TRUE,
+      seed = 1L
+    )
+  )
+  jaspNg::expect_valid_document(res$document)
+
+  # 1. Weekly seasonality: exact 7 unique UTC weekday tick values & full pretty y-domain
+  s_spec <- res$plot("seasonality_1_Weekly")$spec
+  s_line <- Filter(function(ly) identical(if (is.list(ly$mark)) ly$mark$type else ly$mark, "line"), s_spec$layer)[[1L]]
+  testthat::expect_identical(s_line$encoding$x$scale$type, "utc")
+  testthat::expect_identical(s_line$encoding$x$axis$format, "%a")
+  tick_vals <- as.numeric(unlist(s_line$encoding$x$axis$values))
+  testthat::expect_equal(length(tick_vals), 7L)
+  testthat::expect_equal(length(unique(tick_vals)), 7L)
+  y_dom <- as.numeric(s_line$encoding$y$scale$domain)
+  testthat::expect_lte(y_dom[1L], min(s_line$data$values$mean) + 1e-9)
+  testthat::expect_gte(y_dom[2L], max(s_line$data$values$mean) - 1e-9)
+
+  # 2. Performance RMSE plot: y-domain strictly exceeds max cutoff scatter error point & x-scale padded
+  p_spec <- res$plot("performance_plot_rmse")$spec
+  p_pt <- Filter(function(ly) (if (is.list(ly$mark)) ly$mark$type else ly$mark) %in% c("point", "circle"), p_spec$layer)[[1L]]
+  pt_vals <- as.numeric(p_pt$data$values$y)
+  testthat::expect_gt(length(pt_vals), 0L)
+  max_err <- max(pt_vals)
+  py_dom <- as.numeric(p_pt$encoding$y$scale$domain)
+  testthat::expect_gt(py_dom[2L], max_err)
+  testthat::expect_gte(as.numeric(p_pt$encoding$x$scale$padding), 8)
+
+  # 3. Changepoint plot: padded UTC x-axis with uniform date format & tickCount=6, padded y-domain
+  cp_spec <- res$plot("changepoint_plot")$spec
+  cp_pt <- Filter(function(ly) identical(if (is.list(ly$mark)) ly$mark$type else ly$mark, "circle"), cp_spec$layer)[[1L]]
+  testthat::expect_identical(cp_pt$encoding$x$scale$type, "utc")
+  testthat::expect_gte(as.numeric(cp_pt$encoding$x$scale$padding), 12)
+  testthat::expect_identical(as.integer(cp_pt$encoding$x$axis$tickCount), 6L)
+  testthat::expect_true(cp_pt$encoding$x$axis$format %in% c("%H:%M", "%b %d", "%b %Y", "%Y"))
+  deltas <- as.numeric(cp_pt$data$values$delta)
+  cp_y_dom <- as.numeric(cp_pt$encoding$y$scale$domain)
+  testthat::expect_lte(cp_y_dom[1L], min(0.0, min(deltas)) + 1e-9)
+  testthat::expect_gte(cp_y_dom[2L], max(0.0, max(deltas)) - 1e-9)
+})
