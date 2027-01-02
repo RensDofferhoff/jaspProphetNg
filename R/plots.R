@@ -31,6 +31,47 @@
   list(ok = ok, x_dom = x_dom)
 }
 
+.prophet_apply_y_breaks <- function(chart, y_vals, is_percent = FALSE, n_ticks = 6L) {
+  y_fin <- as.double(y_vals)
+  y_fin <- y_fin[is.finite(y_fin)]
+  if (length(y_fin) == 0L) return(chart)
+
+  rng <- range(y_fin)
+  if (rng[2L] <= rng[1L]) {
+    pad <- if (rng[1L] != 0.0) abs(rng[1L]) * 0.1 else 1.0
+    rng <- c(rng[1L] - pad, rng[2L] + pad)
+  }
+  y_brks <- as.numeric(pretty(rng, n = as.integer(n_ticks)))
+  if (length(y_brks) >= 2L) {
+    step <- y_brks[2L] - y_brks[1L]
+    if (min(y_brks) > rng[1L] + 1e-12) y_brks <- c(min(y_brks) - step, y_brks)
+    if (max(y_brks) < rng[2L] - 1e-12) y_brks <- c(y_brks, max(y_brks) + step)
+  }
+  y_sc <- jaspGraphsNg::vl_scale(domain = c(min(y_brks), max(y_brks)), zero = FALSE, nice = FALSE)
+  patch_y <- function(y_enc) {
+    if (!is.list(y_enc)) return(y_enc)
+    y_enc$scale <- y_sc
+    ax <- if (is.list(y_enc$axis)) y_enc$axis else list()
+    ax$values <- I(as.list(y_brks))
+    if (isTRUE(is_percent)) ax$format <- ".0%"
+    y_enc$axis <- ax
+    y_enc
+  }
+
+  spec <- unclass(chart)
+  if (!is.null(spec$layer)) {
+    spec$layer <- I(lapply(unclass(spec$layer), function(ly) {
+      if (is.list(ly$encoding) && is.list(ly$encoding$y)) {
+        ly$encoding$y <- patch_y(ly$encoding$y)
+      }
+      ly
+    }))
+  } else if (is.list(spec$encoding) && is.list(spec$encoding$y)) {
+    spec$encoding$y <- patch_y(spec$encoding$y)
+  }
+  structure(spec, class = "jasp_vl_spec")
+}
+
 .prophet_apply_x_domain <- function(chart, x_dom, is_date) {
   if (is.null(x_dom) || length(x_dom) != 2L || !all(is.finite(x_dom)) || x_dom[2L] <= x_dom[1L]) {
     return(chart)
@@ -113,6 +154,7 @@
     width        = as.integer(width),
     height       = as.integer(height)
   )
+  chart <- .prophet_apply_y_breaks(chart, y_arr[idx], is_percent = FALSE)
   .prophet_apply_x_domain(chart, flt$x_dom, is_date = is_date)
 }
 
@@ -424,7 +466,7 @@
   idx       <- which(is.finite(t_arr) & is.finite(v_arr))
   if (length(idx) == 0L) stop("No finite covariate observations to plot.", call. = FALSE)
 
-  jaspGraphsNg::jg_time_series(
+  chart <- jaspGraphsNg::jg_time_series(
     t            = t_arr[idx],
     y            = v_arr[idx],
     row_ids      = if (!is.null(row_ids)) as.integer(row_ids[idx]) else NULL,
@@ -439,6 +481,7 @@
     width        = as.integer(width),
     height       = as.integer(height)
   )
+  .prophet_apply_y_breaks(chart, v_arr[idx], is_percent = identical(mode, "multiplicative"))
 }
 
 # ── 5. Cross-Validation Performance Plot (via jaspGraphsNg::jg_curve_with_bands)

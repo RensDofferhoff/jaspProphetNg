@@ -1132,3 +1132,47 @@ testthat::test_that("P1 visual-parity regression: unique weekday ticks, padded R
   testthat::expect_lte(cp_y_dom[1L], min(0.0, min(deltas)) + 1e-9)
   testthat::expect_gte(cp_y_dom[2L], max(0.0, max(deltas)) - 1e-9)
 })
+
+testthat::test_that("Wave 9 P0/P1: History & covariate plots bracket full [min, max] y-axis range", {
+  ns <- asNamespace("jaspProphetNg")
+  base_ep <- as.numeric(as.POSIXct("2024-05-05 00:00:00", tz = "UTC"))
+  ts <- base_ep + seq(0, 55) * 86400
+
+  # 1. History plot (y in [12, 74]): y-domain & ticks bracket [10, 80] rather than stopping at 70
+  h_spec <- ns$.prophet_plot_history(
+    t_display = ts, y = seq(12, 74, length.out = 56L),
+    is_date = TRUE, time_label = "date", dep_label = "y_missing", plot_type = "line"
+  )
+  h_js <- jsonlite::fromJSON(jaspNg::jasp_to_json(h_spec), simplifyVector = FALSE)
+  hy_dom <- as.numeric(unlist(h_js$encoding$y$scale$domain))
+  hy_ticks <- as.numeric(unlist(h_js$encoding$y$axis$values))
+  testthat::expect_equal(hy_dom, c(10, 80))
+  testthat::expect_false(isTRUE(h_js$encoding$y$scale$nice))
+  testthat::expect_equal(min(hy_ticks), 10)
+  testthat::expect_equal(max(hy_ticks), 80)
+
+  # 2. Additive covariate plot ([-1.80, 1.97]): brackets [-2, 2]
+  ca_spec <- ns$.prophet_plot_covariate(
+    t_display = ts, values = seq(-1.8028, 1.97, length.out = 56L),
+    is_date = TRUE, time_label = "date", cov_label = "x_promo", plot_type = "both", mode = "additive"
+  )
+  ca_js <- jsonlite::fromJSON(jaspNg::jasp_to_json(ca_spec), simplifyVector = FALSE)
+  ca_dom <- as.numeric(unlist(ca_js$layer[[1L]]$encoding$y$scale$domain))
+  ca_ticks <- as.numeric(unlist(ca_js$layer[[1L]]$encoding$y$axis$values))
+  testthat::expect_equal(ca_dom, c(-2, 2))
+  testthat::expect_equal(min(ca_ticks), -2)
+  testthat::expect_equal(max(ca_ticks), 2)
+
+  # 3. Multiplicative covariate plot ([0.79, 1.21]): brackets [75%, 125%]
+  cm_spec <- ns$.prophet_plot_covariate(
+    t_display = ts, values = seq(0.79, 1.21, length.out = 56L),
+    is_date = TRUE, time_label = "date", cov_label = "x_price", plot_type = "line", mode = "multiplicative"
+  )
+  cm_js <- jsonlite::fromJSON(jaspNg::jasp_to_json(cm_spec), simplifyVector = FALSE)
+  cm_dom <- as.numeric(unlist(cm_js$encoding$y$scale$domain))
+  cm_ticks <- as.numeric(unlist(cm_js$encoding$y$axis$values))
+  testthat::expect_equal(cm_dom, c(0.75, 1.25))
+  testthat::expect_equal(min(cm_ticks), 0.75)
+  testthat::expect_equal(max(cm_ticks), 1.25)
+  testthat::expect_identical(cm_js$encoding$y$axis$format, ".0%")
+})
