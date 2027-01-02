@@ -637,7 +637,7 @@
     jaspGraphsNg::vl_properties(width = as.integer(width), height = as.integer(height))
 }
 
-# ── 7. Posterior Marginal Density Plot (via jaspGraphsNg::jg_marginal_posterior)
+# ── 7. Posterior Marginal Density Plot (aligned 1:1 with Python NG) ──────────
 
 .prophet_plot_posterior <- function(draws, param_label,
                                     ci_lower, ci_upper,
@@ -645,36 +645,99 @@
                                     ci_level = 0.95,
                                     width = 480L, height = 320L) {
   kd <- .prophet_kde_safe(draws)
+  max_y <- max(kd$y, na.rm = TRUE)
+  if (!is.finite(max_y) || max_y <= 0.0) max_y <- 1.0
+  y_bar <- 1.06 * max_y
+  tick_half <- 0.035 * max_y
+  y_top_glyph <- y_bar + tick_half
+
+  if (is.null(point_est) || !is.finite(as.double(point_est)[1L])) {
+    fin_d <- as.double(draws)
+    fin_d <- fin_d[is.finite(fin_d)]
+    point_est <- if (length(fin_d) > 0L) mean(fin_d) else 0.5 * (as.double(ci_lower) + as.double(ci_upper))
+  } else {
+    point_est <- as.double(point_est)[1L]
+  }
+
   x_lo <- min(c(kd$x, ci_lower), na.rm = TRUE)
   x_hi <- max(c(kd$x, ci_upper), na.rm = TRUE)
   x_brks <- as.numeric(pretty(c(x_lo, x_hi), n = 5L))
   if (length(x_brks) < 2L) x_brks <- c(x_lo, max(x_hi, x_lo + 1e-3))
   x_dom <- c(min(x_lo, min(x_brks)), max(x_hi, max(x_brks)))
+  x_sc <- jaspGraphsNg::vl_scale(domain = x_dom, zero = FALSE, nice = FALSE)
+  x_ax <- jaspGraphsNg::vl_axis(title = param_label, values = I(as.list(x_brks)))
 
-  spec <- jaspGraphsNg::jg_marginal_posterior(
-    x               = kd$x,
-    density         = kd$y,
-    point_estimate  = point_est,
-    point_label     = "Posterior Mean",
-    ci_lower        = ci_lower,
-    ci_upper        = ci_upper,
-    ci_level        = ci_level,
-    zero_line       = FALSE,
-    parameter_label = param_label,
-    y_label         = "Density",
-    x_domain        = x_dom,
-    width           = as.integer(width),
-    height          = as.integer(height)
-  )
-  if (!is.null(spec$layer)) {
-    x_sc <- jaspGraphsNg::vl_scale(domain = x_dom, zero = FALSE, nice = FALSE)
-    x_ax <- jaspGraphsNg::vl_axis(title = param_label, values = x_brks)
-    for (i in seq_along(spec$layer)) {
-      if (!is.null(spec$layer[[i]]$encoding$x)) {
-        spec$layer[[i]]$encoding$x$scale <- x_sc
-        spec$layer[[i]]$encoding$x$axis  <- x_ax
-      }
-    }
+  # Guarantee y-domain headroom strictly above the capped CI bar
+  y_brks <- as.numeric(pretty(c(0.0, max(y_top_glyph * 1.06, 1.15 * max_y)), n = 6L))
+  y_brks <- y_brks[is.finite(y_brks) & y_brks >= -1e-12]
+  if (length(y_brks) == 0L || y_brks[1L] > 1e-12) y_brks <- c(0.0, y_brks)
+  if (length(y_brks) >= 2L && max(y_brks) <= y_top_glyph * 1.02) {
+    y_step <- y_brks[length(y_brks)] - y_brks[length(y_brks) - 1L]
+    y_brks <- c(y_brks, max(y_brks) + y_step)
   }
-  spec
+  y_dom_hi <- max(max(y_brks), y_top_glyph * 1.06)
+  y_sc <- jaspGraphsNg::vl_scale(domain = c(0.0, y_dom_hi), zero = TRUE, nice = FALSE)
+  y_ax <- jaspGraphsNg::vl_axis(title = "Density", values = I(as.list(y_brks)))
+
+  x_enc <- jaspGraphsNg::vl_q("x", title = param_label, scale = x_sc, axis = x_ax)
+  y_enc <- jaspGraphsNg::vl_q("density", title = "Density", scale = y_sc, axis = y_ax)
+
+  df_curve <- data.frame(x = kd$x, density = kd$y, stringsAsFactors = FALSE)
+  df_bar <- data.frame(lo = as.double(ci_lower)[1L], hi = as.double(ci_upper)[1L], y = y_bar, stringsAsFactors = FALSE)
+  df_ticks <- data.frame(
+    x    = c(as.double(ci_lower)[1L], as.double(ci_upper)[1L]),
+    y_lo = c(y_bar - tick_half, y_bar - tick_half),
+    y_hi = c(y_bar + tick_half, y_bar + tick_half),
+    stringsAsFactors = FALSE
+  )
+
+  ci_pct <- if (ci_level <= 1.0) as.integer(round(ci_level * 100)) else as.integer(round(ci_level))
+
+  layers <- list(
+    jaspGraphsNg::vl_chart(df_curve) |>
+      jaspGraphsNg::vl_mark_area(opacity = 0.22, color = .PROPHET_BLUE, clip = TRUE) |>
+      jaspGraphsNg::vl_encode(x = x_enc, y = y_enc),
+    jaspGraphsNg::vl_chart(df_curve) |>
+      jaspGraphsNg::vl_mark_line(strokeWidth = 2.0, color = .PROPHET_BLUE, clip = TRUE) |>
+      jaspGraphsNg::vl_encode(
+        x = x_enc,
+        y = y_enc,
+        tooltip = list(
+          jaspGraphsNg::vl_tooltip("x:Q", title = param_label, format = ".4g"),
+          jaspGraphsNg::vl_tooltip("density:Q", title = "Density", format = ".4g")
+        )
+      ),
+    jaspGraphsNg::vl_chart(df_bar) |>
+      jaspGraphsNg::vl_mark_rule(strokeWidth = 2.0, color = .PROPHET_VERMILION, clip = TRUE) |>
+      jaspGraphsNg::vl_encode(
+        x  = jaspGraphsNg::vl_q("lo", title = param_label, scale = x_sc, axis = x_ax),
+        x2 = jaspGraphsNg::vl_field("hi"),
+        y  = jaspGraphsNg::vl_q("y", title = "Density", scale = y_sc, axis = y_ax),
+        tooltip = list(
+          jaspGraphsNg::vl_tooltip("lo:Q", title = sprintf("%d%% CrI Lower", ci_pct), format = ".4g"),
+          jaspGraphsNg::vl_tooltip("hi:Q", title = sprintf("%d%% CrI Upper", ci_pct), format = ".4g")
+        )
+      ),
+    jaspGraphsNg::vl_chart(df_ticks) |>
+      jaspGraphsNg::vl_mark_rule(strokeWidth = 2.0, color = .PROPHET_VERMILION, clip = TRUE) |>
+      jaspGraphsNg::vl_encode(
+        x  = x_enc,
+        y  = jaspGraphsNg::vl_q("y_lo", title = "Density", scale = y_sc, axis = y_ax),
+        y2 = jaspGraphsNg::vl_field("y_hi")
+      )
+  )
+
+  if (is.finite(point_est)) {
+    df_pt <- data.frame(x = point_est, y = y_bar, stringsAsFactors = FALSE)
+    layers[[length(layers) + 1L]] <- jaspGraphsNg::vl_chart(df_pt) |>
+      jaspGraphsNg::vl_mark_point(filled = TRUE, size = 64L, color = .PROPHET_VERMILION, clip = TRUE) |>
+      jaspGraphsNg::vl_encode(
+        x = x_enc,
+        y = jaspGraphsNg::vl_q("y", title = "Density", scale = y_sc, axis = y_ax),
+        tooltip = list(jaspGraphsNg::vl_tooltip("x:Q", title = "Posterior Mean", format = ".4g"))
+      )
+  }
+
+  jaspGraphsNg::vl_layer(layers) |>
+    jaspGraphsNg::vl_properties(width = as.integer(width), height = as.integer(height))
 }
