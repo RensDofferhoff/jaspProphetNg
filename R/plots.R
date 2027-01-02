@@ -320,6 +320,8 @@
                                       mode = c("additive", "multiplicative"),
                                       width = 480L, height = 320L) {
   mode    <- match.arg(mode)
+  days_period <- as.double(period_raw) * unname(jaspNg::JASP_UNIT_TO_DAYS[[unit]] %||% 1.0)
+  is_custom_multiday <- (days_period > 3.0 && days_period <= 15.0 && abs(days_period - 7.0) >= 1e-6)
   ax_spec <- .prophet_seasonality_axis_spec(period_raw, unit)
   is_mult <- identical(mode, "multiplicative")
   y_title <- if (is_mult) paste0(dep_label, " (%)") else dep_label
@@ -330,31 +332,57 @@
   hi_arr  <- as.double(upper)
   has_rib <- all(is.finite(lo_arr)) && all(is.finite(hi_arr)) && any(hi_arr > lo_arr)
 
-  df_s <- data.frame(
-    step = seq_along(ep_arr),
-    t    = jaspNg::jasp_format_time_value(ep_arr, is_date = TRUE, format = "iso"),
-    mean = val_arr,
-    lo   = lo_arr,
-    hi   = hi_arr,
-    stringsAsFactors = FALSE
-  )
-
-  x_axis <- if (identical(ax_spec$format, "%a") && length(ep_arr) > 0L) {
-    t0 <- min(ep_arr, na.rm = TRUE)
-    n_days <- max(1L, min(7L, as.integer(round(as.double(period_raw) * unname(jaspNg::JASP_UNIT_TO_DAYS[[unit]] %||% 1.0)))))
-    tick_ms <- as.numeric((t0 + seq.int(0L, length.out = n_days) * 86400.0) * 1000.0)
-    jaspGraphsNg::vl_axis(format = ax_spec$format, values = I(as.list(tick_ms)))
-  } else {
-    jaspGraphsNg::vl_axis(format = ax_spec$format)
-  }
-  x_enc <- jaspGraphsNg::vl_temporal("t", title = ax_spec$label, scale = jaspGraphsNg::vl_scale(type = "utc"), axis = x_axis)
-
   y_vals <- c(val_arr, if (has_rib) c(lo_arr, hi_arr) else numeric(0))
   y_vals <- y_vals[is.finite(y_vals)]
   y_brks <- if (length(y_vals) > 0L) pretty(range(y_vals), n = 6L) else c(-1, 1)
   y_sc   <- jaspGraphsNg::vl_scale(domain = range(y_brks), nice = FALSE)
   y_ax   <- if (is_mult) jaspGraphsNg::vl_axis(format = ".0%", values = y_brks) else jaspGraphsNg::vl_axis(values = y_brks)
   y_enc  <- jaspGraphsNg::vl_q("mean", title = y_title, scale = y_sc, axis = y_ax)
+
+  if (isTRUE(is_custom_multiday) && length(ep_arr) > 0L) {
+    # Non-weekly custom period (e.g. 14-day Biweekly): plot numeric day of period [0, days_period]
+    t0 <- min(ep_arr, na.rm = TRUE)
+    day_vals <- (ep_arr - t0) / 86400.0
+    day_max <- max(days_period, max(day_vals, na.rm = TRUE))
+    x_brks <- as.numeric(pretty(c(0.0, day_max), n = 7L))
+    all_int <- all(abs(x_brks - round(x_brks)) < 1e-9)
+    x_lbl <- "Day of period"
+    x_ax <- if (all_int) {
+      jaspGraphsNg::vl_axis(title = x_lbl, values = as.list(x_brks), format = ".0f")
+    } else {
+      jaspGraphsNg::vl_axis(title = x_lbl, values = as.list(x_brks))
+    }
+    x_sc <- jaspGraphsNg::vl_scale(domain = c(min(0.0, min(x_brks)), max(day_max, max(x_brks))), zero = FALSE, nice = FALSE)
+    x_enc <- jaspGraphsNg::vl_q("day", scale = x_sc, axis = x_ax)
+    df_s <- data.frame(
+      step = seq_along(ep_arr),
+      day  = day_vals,
+      mean = val_arr,
+      lo   = lo_arr,
+      hi   = hi_arr,
+      stringsAsFactors = FALSE
+    )
+    x_tt <- jaspGraphsNg::vl_tooltip("day:Q", title = x_lbl, format = ".2g")
+  } else {
+    df_s <- data.frame(
+      step = seq_along(ep_arr),
+      t    = jaspNg::jasp_format_time_value(ep_arr, is_date = TRUE, format = "iso"),
+      mean = val_arr,
+      lo   = lo_arr,
+      hi   = hi_arr,
+      stringsAsFactors = FALSE
+    )
+    x_axis <- if (identical(ax_spec$format, "%a") && length(ep_arr) > 0L) {
+      t0 <- min(ep_arr, na.rm = TRUE)
+      n_days <- max(1L, min(7L, as.integer(round(days_period))))
+      tick_ms <- as.numeric((t0 + seq.int(0L, length.out = n_days) * 86400.0) * 1000.0)
+      jaspGraphsNg::vl_axis(format = ax_spec$format, values = I(as.list(tick_ms)))
+    } else {
+      jaspGraphsNg::vl_axis(format = ax_spec$format)
+    }
+    x_enc <- jaspGraphsNg::vl_temporal("t", title = ax_spec$label, scale = jaspGraphsNg::vl_scale(type = "utc"), axis = x_axis)
+    x_tt <- jaspGraphsNg::vl_tooltip("t:T", title = ax_spec$label, format = ax_spec$format)
+  }
 
   layers <- list()
   if (has_rib) {
@@ -372,7 +400,7 @@
     jaspGraphsNg::vl_encode(
       x = x_enc, y = y_enc, order = jaspGraphsNg::vl_q("step"),
       tooltip = list(
-        jaspGraphsNg::vl_tooltip("t:T", title = ax_spec$label, format = ax_spec$format),
+        x_tt,
         jaspGraphsNg::vl_tooltip("mean:Q", title = y_title, format = if (is_mult) ".1%" else ".4f")
       )
     )
@@ -452,17 +480,36 @@
   y_hi_raw <- if (length(all_y) > 0L) max(all_y) * 1.04 else 1.0
   y_brks <- pretty(c(y_lo_raw, y_hi_raw), n = 6L)
 
+  x_title <- sprintf("Horizon (%s)", unit_label)
+  all_h <- c(s_h[ok_s], m_h[ok_m])
+  x_ax <- NULL
+  if (length(all_h) > 0L && all(abs(all_h - round(all_h)) < 1e-6)) {
+    h_lo <- as.integer(floor(min(all_h)))
+    h_hi <- as.integer(ceiling(max(all_h)))
+    h_span <- max(0L, h_hi - h_lo)
+    x_ticks <- if (h_span <= 14L) {
+      as.numeric(seq.int(h_lo, h_hi))
+    } else {
+      step <- max(1L, as.integer(ceiling(h_span / 8.0)))
+      as.numeric(seq.int(h_lo, h_hi, by = step))
+    }
+    x_sc <- jaspGraphsNg::vl_scale(domain = c(as.numeric(h_lo), as.numeric(max(h_hi, h_lo + 1L))), zero = FALSE, nice = FALSE, padding = 12)
+    x_ax <- jaspGraphsNg::vl_axis(title = x_title, values = as.list(x_ticks), format = ".0f")
+  } else {
+    x_sc <- jaspGraphsNg::vl_scale(zero = FALSE, padding = 12)
+  }
+
   spec <- jaspGraphsNg::jg_curve_with_bands(
     df          = df_mean,
     x           = "horizon",
     y           = "val",
     group       = "series",
     points_df   = df_pts,
-    x_label     = sprintf("Horizon (%s)", unit_label),
+    x_label     = x_title,
     y_label     = if (isTRUE(is_percentage)) paste0(metric_label, " (%)") else metric_label,
     group_label = "Series",
     group_order = c("Mean", "Cutoff error"),
-    x_scale     = jaspGraphsNg::vl_scale(zero = FALSE, padding = 12),
+    x_scale     = x_sc,
     y_scale     = jaspGraphsNg::vl_scale(domain = range(y_brks), nice = FALSE),
     width       = as.integer(width),
     height      = as.integer(height),
@@ -473,6 +520,9 @@
     for (i in seq_along(spec$layer)) {
       if (!is.null(spec$layer[[i]]$encoding$y)) {
         spec$layer[[i]]$encoding$y$axis <- y_ax
+      }
+      if (!is.null(x_ax) && !is.null(spec$layer[[i]]$encoding$x)) {
+        spec$layer[[i]]$encoding$x$axis <- x_ax
       }
     }
   }
@@ -552,7 +602,13 @@
                                     ci_level = 0.95,
                                     width = 480L, height = 320L) {
   kd <- .prophet_kde_safe(draws)
-  jaspGraphsNg::jg_marginal_posterior(
+  x_lo <- min(c(kd$x, ci_lower), na.rm = TRUE)
+  x_hi <- max(c(kd$x, ci_upper), na.rm = TRUE)
+  x_brks <- as.numeric(pretty(c(x_lo, x_hi), n = 5L))
+  if (length(x_brks) < 2L) x_brks <- c(x_lo, max(x_hi, x_lo + 1e-3))
+  x_dom <- c(min(x_lo, min(x_brks)), max(x_hi, max(x_brks)))
+
+  spec <- jaspGraphsNg::jg_marginal_posterior(
     x               = kd$x,
     density         = kd$y,
     point_estimate  = point_est,
@@ -563,7 +619,19 @@
     zero_line       = FALSE,
     parameter_label = param_label,
     y_label         = "Density",
+    x_domain        = x_dom,
     width           = as.integer(width),
     height          = as.integer(height)
   )
+  if (!is.null(spec$layer)) {
+    x_sc <- jaspGraphsNg::vl_scale(domain = x_dom, zero = FALSE, nice = FALSE)
+    x_ax <- jaspGraphsNg::vl_axis(title = param_label, values = x_brks)
+    for (i in seq_along(spec$layer)) {
+      if (!is.null(spec$layer[[i]]$encoding$x)) {
+        spec$layer[[i]]$encoding$x$scale <- x_sc
+        spec$layer[[i]]$encoding$x$axis  <- x_ax
+      }
+    }
+  }
+  spec
 }
